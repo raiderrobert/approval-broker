@@ -3,7 +3,7 @@
 **Nobody has tried this with a real Google account yet.** The tests use a fake Google server.
 
 1. Create a Google Cloud project used only for this. Turn on the Gmail, Calendar and Drive APIs and their MCP services. Follow [Google's setup guide](https://developers.google.com/workspace/guides/configure-mcp-servers).
-2. Stop every AI agent on the Mac, and keep them stopped until you finish step 6. A program running as you could copy the client file or secret, read what you type, or open its own Google page and hope you approve that one.
+2. Stop every AI agent on the Mac, and keep them stopped until you finish step 7. A program running as you could copy the client file or secret, read what you type, or open its own Google page and hope you approve that one.
 3. Open a new Terminal window that no agent has used.
 4. In Google Cloud, create a client of type "Desktop app" and select **Use this client for an AI-powered agent**. Google's MCP services reject clients without that setting. Do not leave the project in "Testing", because Google then ends sign-ins after seven days.
 5. In the new Terminal window, turn on Google access, then sign in once for each level you want:
@@ -31,8 +31,8 @@ Every level also asks for `openid` and `userinfo.email`, which are used to check
    - Delete the client file if you downloaded one from Google, and empty the Trash.
    - Run `sudo -k`, so that the next `sudo` asks for your password again, and close the Terminal window.
    - Open [your Google account's connected apps](https://myaccount.google.com/connections). Remove anything you do not expect.
-7. Start your agents again. Copy the entries you need from `mcp.example.json` into your MCP client's settings. Leave out `protocolVersion` if your client does not have that setting.
-8. Remove older Google connections, or agents can use those without asking.
+7. Remove older Google connections, or agents can use those without asking.
+8. Copy the entries you need from `mcp.example.json` into your MCP client's settings, then start your agents again. Leave out `protocolVersion` if your client does not have that setting.
 
 Whenever you sign in again, repeat steps 2, 3, 5 and 6. Repeat step 4 as well if you need a new client.
 

@@ -55,7 +55,7 @@ func peer(c net.Conn) (int, error) {
 	return uid, errors.Join(err, inner)
 }
 
-func Listen(path string, owner int) (net.Listener, error) {
+func Listen(path string, mode os.FileMode) (net.Listener, error) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -63,7 +63,7 @@ func Listen(path string, owner int) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(os.Chmod(path, 0o600), os.Lchown(path, owner, -1)); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		l.Close()
 		return nil, err
 	}

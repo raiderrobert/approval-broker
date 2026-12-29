@@ -31,6 +31,11 @@ const (
 	account  = "_approvalproxy"
 )
 
+const (
+	adminMode = 0o600
+	agentMode = 0o666
+)
+
 const usage = `Usage:
   approval request LEVEL 'reason' [minutes]
   approval status | end | revoke LEVEL
@@ -82,11 +87,11 @@ func serve() error {
 	if err := errors.Join(os.Lchown(sockets, 0, 0), os.Chmod(sockets, 0o755)); err != nil {
 		return err
 	}
-	adminSocket, err := core.Listen(store.Path(admin), 0)
+	adminSocket, err := core.Listen(store.Path(admin), adminMode)
 	if err != nil {
 		return err
 	}
-	agentSocket, err := core.Listen(agent, settings.UID)
+	agentSocket, err := core.Listen(agent, agentMode)
 	if err != nil {
 		return err
 	}

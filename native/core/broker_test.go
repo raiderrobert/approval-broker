@@ -192,7 +192,7 @@ func TestAgentsCannotEnroll(t *testing.T) {
 	defer os.RemoveAll(dir)
 	listen := func(name string, users []int, verbs []string) string {
 		path := filepath.Join(dir, name)
-		l, err := Listen(path, os.Getuid())
+		l, err := Listen(path, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -375,7 +375,7 @@ func TestStopIsImmediateWithIdleClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	l, err := Listen(filepath.Join(dir, "s"), os.Getuid())
+	l, err := Listen(filepath.Join(dir, "s"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -406,7 +406,7 @@ func TestSilentConnectionsDoNotDelayEnd(t *testing.T) {
 	defer os.RemoveAll(dir)
 	listen := func(name string, verbs []string) string {
 		path := filepath.Join(dir, name)
-		l, err := Listen(path, os.Getuid())
+		l, err := Listen(path, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -660,7 +660,7 @@ func TestMalformedMessages(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "s")
-	l, err := Listen(path, os.Getuid())
+	l, err := Listen(path, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}

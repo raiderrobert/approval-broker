@@ -171,10 +171,15 @@ func TestStopSignalEndsAccessAtOnceWithIdleClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	agent, err1 := core.Listen(filepath.Join(dir, "agent"), os.Getuid())
-	admin, err2 := core.Listen(filepath.Join(dir, "admin"), os.Getuid())
+	agent, err1 := core.Listen(filepath.Join(dir, "agent"), agentMode)
+	admin, err2 := core.Listen(filepath.Join(dir, "admin"), adminMode)
 	if err := errors.Join(err1, err2); err != nil {
 		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"agent": 0o666, "admin": 0o600} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Mode().Perm() != mode {
+			t.Fatal(name, info, err)
+		}
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- host(r.store, r.Broker, os.Getuid(), admin, agent) }()

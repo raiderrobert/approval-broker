@@ -105,7 +105,7 @@ func (b *Broker) handle(c net.Conn, users []int, verbs []string) {
 	if Decode(line, &m) == nil && slices.Contains(verbs, m.Verb) {
 		reply = b.answer(m)
 	} else {
-		_ = b.store.Record("refused", "", Row{"why": "invalid message"})
+		_ = b.repeats.record("refused", "", Row{"why": "invalid message"})
 	}
 	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 	_ = json.NewEncoder(c).Encode(reply)

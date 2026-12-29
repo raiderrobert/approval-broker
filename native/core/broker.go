@@ -36,6 +36,7 @@ type Broker struct {
 	providers []Provider
 	session   func() State
 	gap       time.Duration
+	repeats   *repeats
 
 	mu       sync.Mutex
 	state    State
@@ -50,7 +51,7 @@ type Broker struct {
 }
 
 func NewBroker(store *Store, prompter Prompter, session func() State, providers ...Provider) *Broker {
-	return &Broker{store: store, prompter: prompter, providers: providers, session: session, gap: time.Minute}
+	return &Broker{store: store, prompter: prompter, providers: providers, session: session, gap: time.Minute, repeats: &repeats{store: store, window: repeatWindow}}
 }
 
 func (b *Broker) provider(level string) Provider {
@@ -67,6 +68,7 @@ func (b *Broker) Watch(ctx context.Context) {
 	defer tick.Stop()
 	for {
 		b.look()
+		_ = b.repeats.flush(false)
 		select {
 		case <-ctx.Done():
 			return
@@ -114,6 +116,7 @@ func (b *Broker) Stop() {
 	defer b.mu.Unlock()
 	b.stopped = true
 	b.endLocked("service stopped")
+	_ = b.repeats.flush(true)
 }
 
 func (b *Broker) endLocked(cause string) {
@@ -182,15 +185,15 @@ func (b *Broker) begin(level string, asked *int, reason string, revoke bool) (co
 	return ctx, p, minutes, nil
 }
 
-func (b *Broker) ask(ctx context.Context, level, text string) ([]byte, error) {
+func (b *Broker) saved(level string) (record, error) {
 	data, err := b.store.Read("sealed-" + level)
 	if err != nil {
-		return nil, errors.New("not signed in for this level")
+		return record{}, errors.New("not signed in for this level")
 	}
-	saved, err := readRecord(data)
-	if err != nil {
-		return nil, err
-	}
+	return readRecord(data)
+}
+
+func (b *Broker) ask(ctx context.Context, level, text string, saved record) ([]byte, error) {
 	key, err := b.prompter.Open(ctx, level, text, saved.Key)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -216,10 +219,15 @@ func (b *Broker) finish() {
 }
 
 func (b *Broker) refuse(event, level string, err error) error {
+	_ = b.store.Record("refused", level, Row{"request": event, "why": err.Error()})
+	return err
+}
+
+func (b *Broker) refuseUnasked(event, level string, err error) error {
 	if b.provider(level) == nil {
 		level = ""
 	}
-	_ = b.store.Record("refused", level, Row{"request": event, "why": err.Error()})
+	_ = b.repeats.record("refused", level, Row{"request": event, "why": err.Error()})
 	return err
 }
 
@@ -227,20 +235,24 @@ func (b *Broker) Request(level, reason string, asked *int) error {
 	reason = Clean(reason)
 	ctx, p, minutes, err := b.begin(level, asked, reason, false)
 	if err != nil {
-		return b.refuse("request", level, err)
+		return b.refuseUnasked("request", level, err)
 	}
 	defer b.finish()
-	if err := b.open(ctx, p, level, reason, minutes); err != nil {
+	saved, err := b.saved(level)
+	if err != nil {
+		return b.refuseUnasked("request", level, err)
+	}
+	if err := b.open(ctx, p, level, reason, minutes, saved); err != nil {
 		return b.refuse("request", level, err)
 	}
 	return nil
 }
 
-func (b *Broker) open(ctx context.Context, p Provider, level, reason string, minutes int) error {
+func (b *Broker) open(ctx context.Context, p Provider, level, reason string, minutes int, saved record) error {
 	if err := b.store.Record("asked", level, Row{"minutes": minutes}); err != nil {
 		return errors.New("the log cannot be written")
 	}
-	secret, err := b.ask(ctx, level, requestText(level, minutes, reason))
+	secret, err := b.ask(ctx, level, requestText(level, minutes, reason), saved)
 	if err != nil {
 		return err
 	}
@@ -251,7 +263,11 @@ func (b *Broker) open(ctx context.Context, p Provider, level, reason string, min
 	}
 	until := started.Add(min(time.Duration(minutes)*time.Minute, access.Life))
 	run, err := access.Start(ctx, until, func(row Row) error {
-		err := b.store.Record("call", level, row)
+		write := b.store.Record
+		if row["decision"] == "deny" {
+			write = b.repeats.record
+		}
+		err := write("call", level, row)
 		if err != nil {
 			go b.End("log failure")
 		}
@@ -294,13 +310,17 @@ func (b *Broker) endRun(run Running, cause string) {
 func (b *Broker) Revoke(level string) error {
 	ctx, p, _, err := b.begin(level, nil, "", true)
 	if err != nil {
-		return b.refuse("revoke", level, err)
+		return b.refuseUnasked("revoke", level, err)
 	}
 	defer b.finish()
+	saved, err := b.saved(level)
+	if err != nil {
+		return b.refuseUnasked("revoke", level, err)
+	}
 	if err := b.store.Record("asked to revoke", level, nil); err != nil {
 		return errors.New("the log cannot be written")
 	}
-	secret, err := b.ask(ctx, level, p.RevokeText())
+	secret, err := b.ask(ctx, level, p.RevokeText(), saved)
 	if err != nil {
 		return b.refuse("revoke", level, err)
 	}

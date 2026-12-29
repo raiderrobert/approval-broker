@@ -513,6 +513,75 @@ func TestRevokeRemovesEverythingOnlyWhenConfirmed(t *testing.T) {
 	}
 }
 
+func TestRepeatedRefusalsShareOneLine(t *testing.T) {
+	r := newRig(t)
+	lines := func() int { return strings.Count(r.log(), "\n") }
+	if err := r.store.Remove("sealed-sample-write"); err != nil {
+		t.Fatal(err)
+	}
+	before := lines()
+	for range 500 {
+		_ = r.Request("unknown", "reason", nil)
+		_ = r.Request("sample-write", "reason", nil)
+		_ = r.Revoke("sample-write")
+	}
+	if added := lines() - before; added != 3 {
+		t.Fatal("lines added:", added)
+	}
+	r.prompter.refuse = true
+	for range 2 {
+		_ = r.Request("sample-read", "reason", nil)
+	}
+	if n := strings.Count(r.log(), `"why":"not approved"`); n != 2 {
+		t.Fatal("a refused prompt is missing", n)
+	}
+	r.prompter.refuse = false
+	r.open()
+	before = lines()
+	for range 500 {
+		if err := r.provider.record(Row{"decision": "deny", "tool": "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		if err := r.provider.record(Row{"decision": "allow", "tool": "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if added := lines() - before; added != 4 {
+		t.Fatal("lines added for calls:", added)
+	}
+	r.repeats.window = 0
+	r.repeats.mu.Lock()
+	kinds := len(r.repeats.seen)
+	r.repeats.mu.Unlock()
+	before = lines()
+	if err := r.repeats.flush(false); err != nil || lines()-before != kinds {
+		t.Fatal(err, kinds, r.log())
+	}
+	if n := strings.Count(r.log(), `"repeats":499`); n != 4 {
+		t.Fatal("wrong counts", r.log())
+	}
+	before = lines()
+	if err := r.repeats.flush(true); err != nil || lines() != before {
+		t.Fatal("counted twice", err)
+	}
+}
+
+func TestManyKindsOfRefusalStayWithinTheLimit(t *testing.T) {
+	r := newRig(t)
+	before := strings.Count(r.log(), "\n")
+	for n := range 5000 {
+		if err := r.repeats.record("refused", "", Row{"why": n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.Stop()
+	if added := strings.Count(r.log(), "\n") - before; added != repeatKinds+2 || !strings.Contains(r.log(), `"repeats":4979`) {
+		t.Fatal(added)
+	}
+}
+
 func TestLiveSwitch(t *testing.T) {
 	r := newRig(t)
 	r.provider.live = true

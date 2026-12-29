@@ -28,7 +28,10 @@ type Provider interface {
 	NeedsLive() bool
 }
 
-const refusalLimit = 3
+const (
+	refusalLimit = 3
+	refusalRest  = time.Hour
+)
 
 type Broker struct {
 	store     *Store
@@ -42,6 +45,8 @@ type Broker struct {
 	state    State
 	stopped  bool
 	refusals int
+	refused  time.Time
+	rest     time.Duration
 	next     time.Time
 	cancel   context.CancelFunc
 	run      Running
@@ -51,7 +56,7 @@ type Broker struct {
 }
 
 func NewBroker(store *Store, prompter Prompter, session func() State, providers ...Provider) *Broker {
-	return &Broker{store: store, prompter: prompter, providers: providers, session: session, gap: time.Minute, repeats: &repeats{store: store, window: repeatWindow}}
+	return &Broker{store: store, prompter: prompter, providers: providers, session: session, gap: time.Minute, rest: refusalRest, repeats: &repeats{store: store, window: repeatWindow}}
 }
 
 func (b *Broker) provider(level string) Provider {
@@ -85,9 +90,6 @@ func (b *Broker) look() {
 
 func (b *Broker) lookLocked() {
 	now := b.session()
-	if b.state.Locked && now.Open {
-		b.refusals = 0
-	}
 	if now != b.state {
 		cause := "session changed or Mac slept"
 		if now.Locked {
@@ -97,9 +99,7 @@ func (b *Broker) lookLocked() {
 		}
 		b.endLocked(cause)
 	}
-	if now.Open || now.Locked || !b.state.Locked {
-		b.state = now
-	}
+	b.state = now
 	if !b.until.IsZero() && !time.Now().Round(0).Before(b.until.Round(0)) {
 		b.endLocked("expired")
 	}
@@ -163,6 +163,9 @@ func (b *Broker) begin(level string, asked *int, reason string, revoke bool) (co
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.lookLocked()
+	if time.Since(b.refused) >= b.rest {
+		b.refusals = 0
+	}
 	switch {
 	case b.stopped:
 		return nil, nil, 0, errors.New("the service is stopping")
@@ -173,7 +176,7 @@ func (b *Broker) begin(level string, asked *int, reason string, revoke bool) (co
 	case b.run != nil && !revoke:
 		return nil, nil, 0, errors.New("access is already open; end it first")
 	case b.refusals >= refusalLimit:
-		return nil, nil, 0, errors.New("refused three times; lock and unlock the Mac to ask again")
+		return nil, nil, 0, errors.New("refused three times; wait an hour to ask again")
 	case time.Now().Before(b.next):
 		return nil, nil, 0, errors.New("wait a minute between requests")
 	}
@@ -200,6 +203,7 @@ func (b *Broker) ask(ctx context.Context, level, text string, saved record) ([]b
 	b.next = time.Now().Add(b.gap)
 	if err != nil {
 		b.refusals++
+		b.refused = time.Now()
 		return nil, errors.New("not approved")
 	}
 	b.refusals = 0

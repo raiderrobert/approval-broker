@@ -332,19 +332,28 @@ func TestStopsAskingAfterThreeRefusals(t *testing.T) {
 	if len(r.prompter.prompts) != 3 {
 		t.Fatal("prompts:", len(r.prompter.prompts))
 	}
-	for _, s := range []State{{}, unlocked, {Open: true, ID: "2"}} {
+	for _, s := range []State{{}, unlocked, {Locked: true}, unlocked, {Open: true, ID: "2"}} {
 		r.set(s)
 		r.look()
 		_ = r.Request("sample-read", "reason", nil)
 	}
 	if len(r.prompter.prompts) != 3 {
-		t.Fatal("asked again without an unlock")
+		t.Fatal("asked again after a lock")
 	}
-	r.set(State{Locked: true})
-	r.look()
-	r.set(State{Open: true, ID: "2"})
+	r.rest = 0
+	_ = r.Request("sample-read", "reason", nil)
+	r.rest = refusalRest
+	_ = r.Request("sample-read", "reason", nil)
 	r.prompter.refuse = false
 	r.open()
+	r.End("ended by request")
+	r.prompter.refuse = true
+	for range 5 {
+		_ = r.Request("sample-read", "reason", nil)
+	}
+	if len(r.prompter.prompts) != 9 {
+		t.Fatal("wrong count after a wait and an approval", len(r.prompter.prompts))
+	}
 }
 
 func TestOneMinuteBetweenPrompts(t *testing.T) {

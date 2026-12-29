@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -203,5 +207,27 @@ func TestStopSignalEndsAccessAtOnceWithIdleClient(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the service did not stop")
+	}
+}
+
+func TestTrialCallAcceptsOnlyItsOwnAnswer(t *testing.T) {
+	var followed atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		followed.Store(true)
+		_, _ = io.WriteString(w, `{"result":{"content":[{"text":"`+trialAnswer+`"}]}}`)
+	}))
+	defer other.Close()
+	first := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer first.Close()
+	port := first.Listener.Addr().(*net.TCPAddr).Port
+	if text, err := callTrial(port); err == nil || errors.Is(err, errClosed) || followed.Load() {
+		t.Fatal("followed a redirect", text, err)
+	}
+	if stillClosed(port) == nil {
+		t.Fatal("an answering port counted as closed")
+	}
+	first.Close()
+	if err := stillClosed(port); err != nil {
+		t.Fatal(err)
 	}
 }

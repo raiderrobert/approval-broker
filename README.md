@@ -28,7 +28,7 @@ If you find a problem, please open an issue.
 5. The service decrypts the Google refresh token and trades it with Google for a short-lived access token. It refuses if Google granted more or less access than expected.
 6. The service starts a proxy under a separate account that cannot log in, and passes it the access token through a private pipe. The proxy listens on a fixed port on this Mac only. The agent's MCP client calls it with no token, and the proxy adds the token.
 7. The proxy allows only listed tools and a few MCP methods, and sends only to one Google address. It sends each call only after the service confirms that the call is in the log. It passes back only the headers MCP needs, and cuts off a reply that contains the access token. The log has times, kinds of access, methods, tool names, whether each call was allowed, and HTTP status codes. It does not have what tools return, the agent's reasons, the contents of calls, or tokens. Repeated refusals share one line with a count, written after an hour or when the service stops.
-8. Access ends when time runs out, anyone runs `approval end`, the Mac locks or sleeps, the user switches, or the service stops. The service kills the proxy. The proxy also stops itself at the deadline, after sleep, or if the service dies.
+8. Access ends when time runs out, anyone runs `approval end`, the Mac locks or sleeps, the user switches, the log cannot be written, or the service stops. The service kills the proxy. The proxy also stops itself at the deadline, after sleep, or if the service dies.
 
 ## What each part can do
 

@@ -4,4 +4,4 @@
 
 iron-proxy is Copyright 2025 The iron-proxy Authors and is licensed under the Apache License 2.0. The full text is in `LICENSE` beside this file. That commit has no NOTICE file.
 
-`iron.patch` changes `internal/mcp/intercept.go` and `internal/proxy/proxy.go`, and adds `internal/proxy/broker.go`. The iron-proxy authors did not write or review these changes.
+`iron.patch` changes `internal/mcp/intercept.go` and `internal/proxy/proxy.go`, and adds `internal/proxy/broker.go` and `internal/proxy/reply.go`. The iron-proxy authors did not write or review these changes.

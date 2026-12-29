@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "gmail-read": {
+      "url": "http://127.0.0.1:49701/gmail-read",
+      "protocolVersion": "2026-07-28"
+    },
+    "calendar-read": {
+      "url": "http://127.0.0.1:49702/calendar-read",
+      "protocolVersion": "2026-07-28"
+    },
+    "drive-read": {
+      "url": "http://127.0.0.1:49703/drive-read",
+      "protocolVersion": "2026-07-28"
+    },
+    "drive-write": {
+      "url": "http://127.0.0.1:49704/drive-write",
+      "protocolVersion": "2026-07-28"
+    }
+  }
+}

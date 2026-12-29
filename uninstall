@@ -1,0 +1,126 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+programs=/Library/ApprovalService
+state=/private/var/db/approval-service
+sockets=/private/var/run/approval-service
+plist=/Library/LaunchDaemons/local.approval-service.plist
+label=local.approval-service
+account=_approvalproxy
+problems=0
+
+problem() {
+    echo "$1" >&2
+    problems=1
+}
+
+includes() {
+    case " $items " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+record() {
+    names=$(dscl . -list "/$1") || return 2
+    printf '%s\n' "$names" | grep -qx daemon || return 2
+    printf '%s\n' "$names" | grep -qx "$account"
+}
+
+service() {
+    code=0
+    launchctl print "system/$label" >/dev/null 2>&1 || code=$?
+    case $code in
+        0) return 0 ;;
+        113) return 1 ;;
+    esac
+    return 2
+}
+
+stop_service() {
+    launchctl bootout "system/$label" 2>/dev/null || true
+    tries=0
+    while :; do
+        code=0
+        service || code=$?
+        [ "$code" != 1 ] || return 0
+        tries=$((tries + 1))
+        [ "$tries" -lt 100 ] || return 1
+        sleep 0.2
+    done
+}
+
+remove_record() {
+    code=0
+    record "$1" || code=$?
+    [ "$code" != 1 ] || return 0
+    if [ "$code" = 0 ]; then
+        dscl . -delete "/$1/$account" || true
+        code=0
+        record "$1" || code=$?
+    fi
+    case $code in
+        0) problem "Still there: /$1/$account" ;;
+        1) ;;
+        *) problem "macOS could not look up /$1/$account, so it may still be there." ;;
+    esac
+}
+
+main() {
+    [ "$(id -u)" = 0 ] || { echo 'Run this with sudo.' >&2; exit 1; }
+    cd /
+    if [ "${1:-}" = --only ]; then
+        items=$2
+    else
+        items='service plist runtime state Users Groups programs'
+        for kind in Users Groups; do
+            code=0
+            record "$kind" || code=$?
+            [ "$code" -lt 2 ] || { echo 'macOS could not look up accounts. Nothing was removed.' >&2; exit 1; }
+        done
+        echo 'This removes the approval service, its settings and log, and every saved sign-in.'
+        echo 'It cannot be undone. You would need to sign in to Google again after a new install.'
+        echo 'It does not cancel access at Google. To do that, stop here and first run:'
+        echo "  $programs/approval revoke LEVEL"
+        printf 'Type remove to continue: '
+        read -r answer || answer=
+        [ "$answer" = remove ] || { echo 'Nothing was removed.'; exit 1; }
+    fi
+    if includes service && ! stop_service; then
+        echo 'macOS did not confirm that the service stopped. Nothing else was removed.' >&2
+        exit 1
+    fi
+    if includes plist; then
+        rm -f "$plist" || true
+        ! exists "$plist" || problem "Still there: $plist"
+    fi
+    if includes runtime && exists "$sockets"; then
+        rm -f "$sockets/agent.sock" || true
+        rmdir "$sockets" || problem "Still there: $sockets. It holds something this service did not make."
+    fi
+    if includes state; then
+        rm -rf "$state" || true
+        ! exists "$state" || problem "Still there: $state"
+    fi
+    for kind in Users Groups; do
+        if includes "$kind"; then remove_record "$kind"; fi
+    done
+    if [ "$problems" != 0 ]; then
+        echo 'Not everything was removed.' >&2
+        ! exists "$programs/uninstall" || echo "To try again: sudo $programs/uninstall" >&2
+        exit 1
+    fi
+    if includes programs; then
+        rm -rf "$programs" || true
+        ! exists "$programs" || { echo "Still there: $programs" >&2; exit 1; }
+    fi
+    echo 'Removed.'
+}
+
+main "$@"
+exit

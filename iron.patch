@@ -1,0 +1,267 @@
+Changes to iron-proxy (https://github.com/paradigmxyz/iron-proxy), commit
+a6e4d22930bbc34ebde7d9755f7185540e04cfe1. Copyright 2025 The iron-proxy Authors,
+licensed under the Apache License 2.0. See third_party/iron-proxy/LICENSE.
+Changed: internal/mcp/intercept.go, internal/proxy/proxy.go.
+Added: internal/proxy/broker.go. These changes are not from the iron-proxy authors.
+
+diff --git a/internal/mcp/intercept.go b/internal/mcp/intercept.go
+index a56d3ca..c4e62b1 100644
+--- a/internal/mcp/intercept.go
++++ b/internal/mcp/intercept.go
+@@ -8,6 +8,7 @@ import (
+ 	"io"
+ 	"mime"
+ 	"net/http"
++	"os"
+ 	"strconv"
+ 
+ 	"github.com/ironsh/iron-proxy/internal/transform"
+@@ -137,6 +138,13 @@ func (p *Policy) EvaluateRequestWithBody(server *Server, req *http.Request, body
+ 			}
+ 		case MethodToolsList:
+ 			trace.recordToolsListID(m.ID)
++		case "server/discover", "initialize", "notifications/initialized", "ping":
++		default:
++			if os.Getenv("BROKER_SERVICE") != "" {
++				entry.Decision = DecisionDeny
++				entry.Reason = "method_not_allowed"
++				denyAny = true
++			}
+ 		}
+ 		trace.Append(entry)
+ 	}
+diff --git a/internal/proxy/broker.go b/internal/proxy/broker.go
+new file mode 100644
+index 0000000..4c80a06
+--- /dev/null
++++ b/internal/proxy/broker.go
+@@ -0,0 +1,145 @@
++package proxy
++
++import (
++	"encoding/json"
++	"net/http"
++	"os"
++	"strconv"
++	"sync"
++	"time"
++
++	"golang.org/x/sys/unix"
++
++	"github.com/ironsh/iron-proxy/internal/transform"
++)
++
++var service = os.Getenv("BROKER_SERVICE")
++var parent int
++var deadline time.Time
++var wall int64
++var sleeps [2]unix.Timeval
++var rows, sends sync.Mutex
++var confirmed = os.NewFile(4, "confirmed")
++
++const confirmWait = 2 * time.Second
++
++func init() {
++	if service == "" {
++		return
++	}
++	parent, _ = strconv.Atoi(os.Getenv("BROKER_PARENT"))
++	wall, _ = strconv.ParseInt(os.Getenv("BROKER_UNTIL"), 10, 64)
++	now := time.Now()
++	deadline = now.Add(time.UnixMilli(wall).Sub(now))
++	sleeps = lastSleep()
++	checkGrant()
++	go func() {
++		for range time.NewTicker(25 * time.Millisecond).C {
++			checkGrant()
++		}
++	}()
++	time.AfterFunc(time.Until(deadline), func() { os.Exit(0) })
++}
++
++func lastSleep() [2]unix.Timeval {
++	slept, err := unix.SysctlTimeval("kern.sleeptime")
++	if err != nil {
++		os.Exit(1)
++	}
++	woke, err := unix.SysctlTimeval("kern.waketime")
++	if err != nil {
++		os.Exit(1)
++	}
++	return [2]unix.Timeval{*slept, *woke}
++}
++
++func checkGrant() {
++	now := time.Now()
++	if lastSleep() != sleeps || parent <= 1 || os.Getppid() != parent || !now.Before(deadline) || now.UnixMilli() >= wall {
++		os.Exit(0)
++	}
++}
++
++func writeRow(row map[string]any) {
++	rows.Lock()
++	defer rows.Unlock()
++	if json.NewEncoder(os.Stdout).Encode(row) != nil {
++		os.Exit(1)
++	}
++}
++
++func recordSend(row map[string]any) {
++	sends.Lock()
++	defer sends.Unlock()
++	late := time.AfterFunc(confirmWait, func() { os.Exit(1) })
++	defer late.Stop()
++	writeRow(row)
++	reply := make([]byte, 1)
++	if n, err := confirmed.Read(reply); err != nil || n != 1 || reply[0] != 1 {
++		os.Exit(1)
++	}
++}
++
++func brokerReady() {
++	if service != "" {
++		writeRow(map[string]any{"event": "ready"})
++	}
++}
++
++type brokerCall struct{ method, tool, decision string }
++
++func (p *Proxy) brokerCalls(r *http.Request, result *transform.PipelineResult) []brokerCall {
++	var calls []brokerCall
++	s := p.mcpPolicy.Load().MatchServer(r)
++	if s == nil || result.MCP == nil {
++		return calls
++	}
++	for _, msg := range result.MCP.MCPMessages() {
++		if msg["direction"] != "request" {
++			continue
++		}
++		var c brokerCall
++		c.method, _ = msg["method"].(string)
++		c.tool, _ = msg["tool"].(string)
++		c.decision, _ = msg["decision"].(string)
++		switch c.method {
++		case "server/discover", "initialize", "notifications/initialized", "ping", "tools/list", "tools/call":
++		default:
++			c.method = "other"
++		}
++		if !s.AllowedToolNames()[c.tool] {
++			c.tool = ""
++		}
++		calls = append(calls, c)
++	}
++	return calls
++}
++
++func (p *Proxy) brokerForward(r, upstream *http.Request, result *transform.PipelineResult) bool {
++	calls := p.brokerCalls(r, result)
++	if len(calls) != 1 || calls[0].decision != "allow" {
++		return false
++	}
++	c := calls[0]
++	upstream.Header.Set("Mcp-Method", c.method)
++	upstream.Header.Del("Mcp-Name")
++	if c.tool != "" {
++		upstream.Header.Set("Mcp-Name", c.tool)
++	}
++	recordSend(map[string]any{"event": "sent", "method": c.method, "tool": c.tool, "decision": "allow", "status": 0})
++	checkGrant()
++	return true
++}
++
++func (p *Proxy) brokerAudit(r *http.Request, result *transform.PipelineResult) {
++	calls := p.brokerCalls(r, result)
++	if len(calls) == 0 {
++		calls = []brokerCall{{method: "other", decision: "deny"}}
++	}
++	for _, c := range calls {
++		if result.StatusCode < 200 || result.StatusCode >= 300 {
++			c.decision = "deny"
++		}
++		writeRow(map[string]any{"event": "done", "method": c.method, "tool": c.tool, "decision": c.decision, "status": result.StatusCode})
++	}
++}
+diff --git a/internal/proxy/proxy.go b/internal/proxy/proxy.go
+index 7995e1d..49b1bf0 100644
+--- a/internal/proxy/proxy.go
++++ b/internal/proxy/proxy.go
+@@ -19,6 +19,7 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"net/url"
++	"os"
+ 	"strconv"
+ 	"strings"
+ 	"sync/atomic"
+@@ -232,10 +233,14 @@ func (p *Proxy) ListenAndServe() error {
+ 			return
+ 		}
+ 		p.logger.Info("http proxy starting", slog.String("addr", ln.Addr().String()))
++		brokerReady()
+ 		errc <- fmt.Errorf("http: %w", p.httpServer.Serve(ln))
+ 	}()
+ 
+ 	go func() {
++		if service != "" {
++			return
++		}
+ 		if p.tlsMode == config.TLSModeSNIOnly {
+ 			errc <- p.serveHTTPSSNI()
+ 		} else {
+@@ -365,7 +370,9 @@ func (p *Proxy) beginPipelineRun(result *transform.PipelineResult, tnt *transfor
+ 	return pl, func() {
+ 		result.Duration = time.Since(result.StartedAt)
+ 		result.Err = sanitizeURLError(result.Err)
+-		pl.EmitAudit(result)
++		if service == "" {
++			pl.EmitAudit(result)
++		}
+ 	}
+ }
+ 
+@@ -556,6 +563,18 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+ 
+ 	pl, finish := p.beginPipelineRun(result, tnt)
+ 	defer finish()
++	if service != "" {
++		checkGrant()
++		defer p.brokerAudit(r, result)
++		if r.Host != os.Getenv("BROKER_HOST") || r.RequestURI != "/"+service || len(r.Header.Values("Origin")) != 0 || r.Method != "POST" || len(r.Header.Values("Upgrade")) != 0 {
++			result.StatusCode = http.StatusForbidden
++			if r.Method != "POST" {
++				result.StatusCode = http.StatusMethodNotAllowed
++			}
++			w.WriteHeader(result.StatusCode)
++			return
++		}
++	}
+ 	if result.Tenant == nil {
+ 		result.Tenant = tenantToken
+ 	}
+@@ -817,6 +836,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+ 		upstreamReq.Body = http.NoBody
+ 	}
+ 
++	if service != "" && !p.brokerForward(r, upstreamReq, result) {
++		result.StatusCode = http.StatusForbidden
++		w.WriteHeader(result.StatusCode)
++		return
++	}
+ 	resp, err := p.doUpstream(upstreamReq)
+ 	if err != nil {
+ 		if markIfClientCancel(r, err, result) {
+@@ -829,6 +853,14 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+ 		return
+ 	}
+ 	defer resp.Body.Close()
++	if service != "" && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
++		result.StatusCode = resp.StatusCode
++		if result.StatusCode < 400 {
++			result.StatusCode = http.StatusBadGateway
++		}
++		w.WriteHeader(result.StatusCode)
++		return
++	}
+ 
+ 	if responseRetryEnabled {
+ 		chargeStarted := time.Now()

@@ -1,0 +1,144 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
+
+source=@SOURCE@
+programs=/Library/ApprovalService
+state=/private/var/db/approval-service
+sockets=/private/var/run/approval-service
+plist=/Library/LaunchDaemons/local.approval-service.plist
+label=local.approval-service
+account=_approvalproxy
+staging=/private/var/root
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+main() {
+    [ "$(id -u)" = 0 ] || fail 'Run this with sudo.'
+    person=${SUDO_UID:-0}
+    [ "$person" -ge 501 ] && [ "$(stat -f %u /dev/console)" = "$person" ] || fail 'Run this with sudo from your own active Mac session.'
+    cd /
+    for path in "$programs" "$state" "$sockets" "$plist"; do
+        if [ -e "$path" ] || [ -L "$path" ]; then fail "$path already exists. Nothing was installed."; fi
+    done
+    code=0
+    launchctl print "system/$label" >/dev/null 2>&1 || code=$?
+    case $code in
+        0) fail "The service $label already exists. Nothing was installed." ;;
+        113) ;;
+        *) fail 'macOS could not check for an existing service. Nothing was installed.' ;;
+    esac
+    users=$(dscl . -list /Users UniqueID) || fail 'macOS could not list users. Nothing was installed.'
+    groups=$(dscl . -list /Groups PrimaryGroupID) || fail 'macOS could not list groups. Nothing was installed.'
+    for list in "$users" "$groups"; do
+        printf '%s\n' "$list" | awk '$1 == "daemon" && $NF == 1 { found = 1 } END { exit !found }' ||
+            fail 'macOS returned an incomplete account list. Nothing was installed.'
+        if printf '%s\n' "$list" | awk -v name="$account" '$1 == name { found = 1 } END { exit !found }'; then
+            fail "The account $account already exists. Nothing was installed."
+        fi
+    done
+    id=499
+    while printf '%s\n%s\n' "$users" "$groups" | awk -v id="$id" '$NF == id { found = 1 } END { exit !found }'; do
+        id=$((id - 1))
+        [ "$id" -ge 450 ] || fail 'No free account number. Nothing was installed.'
+    done
+
+    work=$(mktemp -d "$staging/approval-install.XXXXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    for name in uninstall approval approval-proxy presence; do
+        cat "$source/$name" > "$work/$name"
+    done
+    (cd "$work" && shasum -a 256 -c - <<'HASHES') || fail 'A file does not match the reviewed version. Nothing was installed.'
+@HASHES@
+HASHES
+
+    created=
+    trap '' HUP INT TERM
+    trap 'result=$?; if [ "$result" != 0 ]; then echo "Install failed. Removing only what it added." >&2; sh "$work/uninstall" --only "$created" || true; fi; rm -rf "$work"' EXIT
+    mkdir "$programs"
+    created="$created programs"
+    for name in uninstall approval approval-proxy presence; do
+        cat "$work/$name" > "$programs/$name"
+    done
+    chown -R root:wheel "$programs"
+    chmod 755 "$programs" "$programs"/*
+
+    created="$created Groups"
+    dscl . -create "/Groups/$account"
+    dscl . -create "/Groups/$account" PrimaryGroupID "$id"
+    dscl . -create "/Groups/$account" Password '*'
+    created="$created Users"
+    dscl . -create "/Users/$account"
+    dscl . -create "/Users/$account" UniqueID "$id"
+    dscl . -create "/Users/$account" PrimaryGroupID "$id"
+    dscl . -create "/Users/$account" UserShell /usr/bin/false
+    dscl . -create "/Users/$account" NFSHomeDirectory /var/empty
+    dscl . -create "/Users/$account" RealName 'Approval proxy'
+    dscl . -create "/Users/$account" IsHidden 1
+    dscl . -create "/Users/$account" Password '*'
+
+    mkdir -m 700 "$state"
+    created="$created state"
+    cat > "$state/settings.json" <<SETTINGS
+{
+  "uid": $person,
+  "live": false,
+  "levels": {
+    "trial": {"default": 5, "maximum": 60},
+    "gmail-read": {"default": 60, "maximum": 60},
+    "calendar-read": {"default": 60, "maximum": 60},
+    "drive-read": {"default": 60, "maximum": 60},
+    "drive-write": {"default": 60, "maximum": 60}
+  }
+}
+SETTINGS
+    chown -R root:wheel "$state"
+
+    "$programs/approval" selftest
+
+    created="$created plist"
+    cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$programs/approval</string>
+        <string>serve</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardErrorPath</key>
+    <string>$state/errors.log</string>
+</dict>
+</plist>
+PLIST
+    chown root:wheel "$plist"
+    chmod 644 "$plist"
+    created="$created service runtime"
+    launchctl bootstrap system "$plist"
+    tries=0
+    until "$programs/approval" status >/dev/null 2>&1; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 50 ] || fail 'The service did not start.'
+        sleep 0.2
+    done
+    echo 'Installed. Google access is off.'
+    echo "Try it with a made-up secret: sudo $programs/approval trial"
+}
+
+main "$@"

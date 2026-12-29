@@ -29,7 +29,9 @@ type Reply struct {
 }
 
 var AgentVerbs = []string{"request", "status", "end", "revoke"}
-var AdminVerbs = []string{"enroll", "live"}
+var AdminVerbs = []string{"enroll", "live", "end"}
+
+const firstMessageWait = 500 * time.Millisecond
 
 func peer(c net.Conn) (int, error) {
 	u, ok := c.(*net.UnixConn)
@@ -53,7 +55,7 @@ func peer(c net.Conn) (int, error) {
 	return uid, errors.Join(err, inner)
 }
 
-func Listen(path string, owner int) (net.Listener, error) {
+func Listen(path string, mode os.FileMode) (net.Listener, error) {
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
@@ -61,7 +63,7 @@ func Listen(path string, owner int) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(os.Chmod(path, 0o600), os.Lchown(path, owner, -1)); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		l.Close()
 		return nil, err
 	}
@@ -93,7 +95,7 @@ func (b *Broker) handle(c net.Conn, users []int, verbs []string) {
 	if err != nil || !slices.Contains(users, uid) {
 		return
 	}
-	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(firstMessageWait))
 	line, err := bufio.NewReader(io.LimitReader(c, 32768)).ReadBytes('\n')
 	if err != nil {
 		return
@@ -103,7 +105,7 @@ func (b *Broker) handle(c net.Conn, users []int, verbs []string) {
 	if Decode(line, &m) == nil && slices.Contains(verbs, m.Verb) {
 		reply = b.answer(m)
 	} else {
-		_ = b.store.Record("refused", "", Row{"why": "invalid message"})
+		_ = b.repeats.record("refused", "", Row{"why": "invalid message"})
 	}
 	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
 	_ = json.NewEncoder(c).Encode(reply)

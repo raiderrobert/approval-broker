@@ -83,7 +83,14 @@ func startWith(t *testing.T, life time.Duration, record func(core.Row) error) *r
 		case strings.Contains(string(body), "redirect"):
 			w.Header().Set("Location", "https://example.invalid/")
 			w.WriteHeader(307)
+		case strings.Contains(string(body), "reply-"):
+			for _, c := range replies {
+				if strings.Contains(string(body), c.name) {
+					c.write(w)
+				}
+			}
 		case strings.Contains(string(body), "slow"):
+			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(200)
 			w.(http.Flusher).Flush()
 			<-q.Context().Done()
@@ -109,6 +116,11 @@ func startWith(t *testing.T, life time.Duration, record func(core.Row) error) *r
 	r.run = run
 	t.Cleanup(run.Stop)
 	return r
+}
+
+func (r *rig) stop() {
+	r.run.Stop()
+	<-r.run.Logged()
 }
 
 func body(method, tool, text string) string {
@@ -139,6 +151,121 @@ func (r *rig) send(verb, path, data string, edit func(*http.Request)) int {
 	return res.StatusCode
 }
 
+type reply struct {
+	name  string
+	code  int
+	want  string
+	write func(http.ResponseWriter)
+}
+
+func plainReply(kind string, headers map[string]string, parts ...string) func(http.ResponseWriter) {
+	return func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", kind)
+		for name, value := range headers {
+			w.Header().Set(name, value)
+		}
+		for _, part := range parts {
+			_, _ = io.WriteString(w, part)
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+func escaped(text string) string {
+	var out strings.Builder
+	for _, c := range []byte(text) {
+		fmt.Fprintf(&out, "\\u%04X", c)
+	}
+	return out.String()
+}
+
+const (
+	jsonStart = `{"jsonrpc":"2.0","id":1,"result":{"text":"`
+	jsonEnd   = `"}}`
+	streamed  = "text/event-stream"
+	goodEvent = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
+)
+
+var replies = []reply{
+	{"reply-headers", 200, "fine", plainReply("application/json", map[string]string{"X-Echo": token, "Set-Cookie": "a=" + token, "Mcp-Session-Id": "session-1"}, jsonStart+"fine"+jsonEnd)},
+	{"reply-near", 200, token[:20] + `\u0066 fictional`, plainReply("application/json; charset=UTF-8", nil, jsonStart+token[:20], `\u0066 fictional`+jsonEnd)},
+	{"reply-stream", 200, token[:9], plainReply(streamed, nil, "data: "+jsonStart+token[:9], jsonEnd+"\n\n")},
+	{"reply-json", 502, "", plainReply("application/json", nil, jsonStart+token+jsonEnd)},
+	{"reply-split", 502, "", plainReply("application/json", nil, jsonStart+token[:5], token[5:12], token[12:]+jsonEnd)},
+	{"reply-escaped", 502, "", plainReply("application/json", nil, jsonStart+token[:5]+escaped(token[5:9])[:3], escaped(token[5:9])[3:]+token[9:]+jsonEnd)},
+	{"reply-event", 200, "notifications/progress", plainReply(streamed, nil, goodEvent, "data: "+jsonStart+token[:7], token[7:]+jsonEnd+"\n\n", goodEvent+"after")},
+	{"reply-session", 502, "", plainReply("application/json", map[string]string{"Mcp-Session-Id": "x" + token}, jsonStart+jsonEnd)},
+	{"reply-compressed", 502, "", plainReply("application/json", map[string]string{"Content-Encoding": "br"}, "compressed")},
+	{"reply-encoding", 502, "", plainReply("application/json; charset=utf-16", nil, jsonStart+jsonEnd)},
+	{"reply-html", 502, "", plainReply("text/html", nil, "hello")},
+}
+
+func (r *rig) read(data string) (int, string, http.Header) {
+	r.t.Helper()
+	res, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d/gmail-read", r.port), "application/json", strings.NewReader(data))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	out, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(out), res.Header
+}
+
+func TestRepliesNeverCarryTheToken(t *testing.T) {
+	r := start(t, 20*time.Second)
+	for _, c := range replies {
+		t.Run(c.name, func(t *testing.T) {
+			code, out, headers := r.read(body("tools/call", "get_message", c.name))
+			var text struct{ Result struct{ Text string } }
+			_ = json.Unmarshal([]byte(out), &text)
+			if all := out + text.Result.Text + fmt.Sprint(headers); strings.Contains(all, token) || strings.Contains(all, "after") {
+				t.Fatal("token or later text returned", out, headers)
+			}
+			if code != c.code || !strings.Contains(out, c.want) {
+				t.Fatal(code, out)
+			}
+			for name := range headers {
+				if !strings.Contains("Content-Type Content-Length Date Mcp-Session-Id X-Content-Type-Options", name) {
+					t.Fatal("extra header", name)
+				}
+			}
+			if c.name == "reply-headers" && headers.Get("Mcp-Session-Id") != "session-1" {
+				t.Fatal("session missing", headers)
+			}
+		})
+	}
+	r.stop()
+	for n, c := range replies {
+		want := "allow"
+		if c.code != 200 || c.name == "reply-event" {
+			want = "deny"
+		}
+		if row := r.rows[2*n+1]; row["step"] != "done" || row["decision"] != want {
+			t.Fatal(c.name, row)
+		}
+	}
+}
+
+func TestRequestsAreAlwaysPlainJSON(t *testing.T) {
+	r := start(t, 10*time.Second)
+	good := body("tools/call", "get_message", "x")
+	for _, kind := range []string{"application/json; charset=utf-7", "text/plain", ""} {
+		if code := r.send("POST", "/gmail-read", good, func(q *http.Request) { q.Header.Set("Content-Type", kind) }); code != 200 {
+			t.Fatal(kind, code)
+		}
+	}
+	for _, q := range r.seen {
+		if kinds := q.Header.Values("Content-Type"); len(kinds) != 1 || kinds[0] != "application/json" {
+			t.Fatal(kinds)
+		}
+	}
+	before := r.calls()
+	if code := r.send("POST", "/gmail-read", strings.Replace(good, `"x"`, "\"\xff\"", 1), nil); code != 403 || r.calls() != before {
+		t.Fatal("invalid text was sent", code, r.calls())
+	}
+}
+
 func TestTokenHandoffAndLog(t *testing.T) {
 	r := start(t, 10*time.Second)
 	for range 2 {
@@ -159,7 +286,7 @@ func TestTokenHandoffAndLog(t *testing.T) {
 	r.send("POST", "/gmail-read", body("tools/call", "tool-canary", "x"), nil)
 	r.send("POST", "/gmail-read?q=query-canary", body("tools/call", "get_message", "x"), nil)
 	r.send("POST", "/gmail-read", body("method-canary", "get_message", "x"), nil)
-	r.run.Stop()
+	r.stop()
 	text := fmt.Sprint(r.rows)
 	if strings.Contains(text, "canary") || strings.Contains(text, token) {
 		t.Fatal(text)
@@ -188,7 +315,7 @@ func TestOnlyKnownMethods(t *testing.T) {
 	if r.calls() != 5 {
 		t.Fatal(r.calls())
 	}
-	r.run.Stop()
+	r.stop()
 	for _, row := range r.rows[:len(refused)] {
 		if row["decision"] != "deny" || row["method"] != "other" {
 			t.Fatal(row)
@@ -253,7 +380,7 @@ func TestCallCutOffByEndIsStillLogged(t *testing.T) {
 	for r.calls() == 0 {
 		time.Sleep(5 * time.Millisecond)
 	}
-	r.run.Stop()
+	r.stop()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -261,6 +388,26 @@ func TestCallCutOffByEndIsStillLogged(t *testing.T) {
 	}
 	if len(r.rows) == 0 || r.rows[0]["step"] != "sent" || r.rows[0]["tool"] != "get_message" {
 		t.Fatal("call is missing from the log", r.rows)
+	}
+}
+
+func TestStopDoesNotWaitForAStuckLog(t *testing.T) {
+	hang, stuck := make(chan struct{}), make(chan struct{})
+	r := startWith(t, 10*time.Second, func(core.Row) error {
+		close(stuck)
+		<-hang
+		return errors.New("stuck")
+	})
+	defer close(hang)
+	go r.send("POST", "/gmail-read", body("tools/call", "not-listed", "x"), nil)
+	<-stuck
+	began := time.Now()
+	r.run.Stop()
+	if took := time.Since(began); took > 300*time.Millisecond {
+		t.Fatal("waited for the log", took)
+	}
+	if code := r.send("POST", "/gmail-read", body("tools/call", "get_message", "x"), nil); code != 0 {
+		t.Fatal("still answering", code)
 	}
 }
 

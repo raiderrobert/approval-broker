@@ -2,7 +2,8 @@ Changes to iron-proxy (https://github.com/paradigmxyz/iron-proxy), commit
 a6e4d22930bbc34ebde7d9755f7185540e04cfe1. Copyright 2025 The iron-proxy Authors,
 licensed under the Apache License 2.0. See third_party/iron-proxy/LICENSE.
 Changed: internal/mcp/intercept.go, internal/proxy/proxy.go.
-Added: internal/proxy/broker.go. These changes are not from the iron-proxy authors.
+Added: internal/proxy/broker.go, internal/proxy/reply.go.
+These changes are not from the iron-proxy authors.
 
 diff --git a/internal/mcp/intercept.go b/internal/mcp/intercept.go
 index a56d3ca..c4e62b1 100644
@@ -32,10 +33,10 @@ index a56d3ca..c4e62b1 100644
  	}
 diff --git a/internal/proxy/broker.go b/internal/proxy/broker.go
 new file mode 100644
-index 0000000..4c80a06
+index 0000000..26e703c
 --- /dev/null
 +++ b/internal/proxy/broker.go
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,147 @@
 +package proxy
 +
 +import (
@@ -45,6 +46,7 @@ index 0000000..4c80a06
 +	"strconv"
 +	"sync"
 +	"time"
++	"unicode/utf8"
 +
 +	"golang.org/x/sys/unix"
 +
@@ -153,12 +155,13 @@ index 0000000..4c80a06
 +	return calls
 +}
 +
-+func (p *Proxy) brokerForward(r, upstream *http.Request, result *transform.PipelineResult) bool {
++func (p *Proxy) brokerForward(r, upstream *http.Request, body []byte, result *transform.PipelineResult) bool {
 +	calls := p.brokerCalls(r, result)
-+	if len(calls) != 1 || calls[0].decision != "allow" {
++	if len(calls) != 1 || calls[0].decision != "allow" || !utf8.Valid(body) {
 +		return false
 +	}
 +	c := calls[0]
++	upstream.Header.Set("Content-Type", "application/json")
 +	upstream.Header.Set("Mcp-Method", c.method)
 +	upstream.Header.Del("Mcp-Name")
 +	if c.tool != "" {
@@ -182,7 +185,7 @@ index 0000000..4c80a06
 +	}
 +}
 diff --git a/internal/proxy/proxy.go b/internal/proxy/proxy.go
-index 7995e1d..49b1bf0 100644
+index 7995e1d..41766d4 100644
 --- a/internal/proxy/proxy.go
 +++ b/internal/proxy/proxy.go
 @@ -19,6 +19,7 @@ import (
@@ -242,7 +245,7 @@ index 7995e1d..49b1bf0 100644
  		upstreamReq.Body = http.NoBody
  	}
  
-+	if service != "" && !p.brokerForward(r, upstreamReq, result) {
++	if service != "" && !p.brokerForward(r, upstreamReq, preSwapBody, result) {
 +		result.StatusCode = http.StatusForbidden
 +		w.WriteHeader(result.StatusCode)
 +		return
@@ -250,7 +253,7 @@ index 7995e1d..49b1bf0 100644
  	resp, err := p.doUpstream(upstreamReq)
  	if err != nil {
  		if markIfClientCancel(r, err, result) {
-@@ -829,6 +853,14 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
+@@ -829,6 +853,22 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
  		return
  	}
  	defer resp.Body.Close()
@@ -262,6 +265,212 @@ index 7995e1d..49b1bf0 100644
 +		w.WriteHeader(result.StatusCode)
 +		return
 +	}
++	if service != "" {
++		resp = brokerReply(upstreamReq, resp, result)
++		if resp == nil {
++			result.StatusCode = http.StatusBadGateway
++			w.WriteHeader(result.StatusCode)
++			return
++		}
++	}
  
  	if responseRetryEnabled {
  		chargeStarted := time.Now()
+diff --git a/internal/proxy/reply.go b/internal/proxy/reply.go
+new file mode 100644
+index 0000000..f8cad43
+--- /dev/null
++++ b/internal/proxy/reply.go
+@@ -0,0 +1,192 @@
++package proxy
++
++import (
++	"errors"
++	"io"
++	"mime"
++	"net/http"
++	"strconv"
++	"strings"
++
++	"github.com/ironsh/iron-proxy/internal/transform"
++)
++
++var errTokenInReply = errors.New("the reply contained the access token")
++
++const noCharacter = -1
++
++type matcher struct {
++	word   string
++	next   []int
++	starts []int64
++}
++
++func newMatcher(word string) *matcher {
++	next := make([]int, len(word))
++	for i, k := 1, 0; i < len(word); i++ {
++		for k > 0 && word[i] != word[k] {
++			k = next[k-1]
++		}
++		if word[i] == word[k] {
++			k++
++		}
++		next[i] = k
++	}
++	return &matcher{word: word, next: next}
++}
++
++func (m *matcher) add(c int, at int64) bool {
++	state := len(m.starts)
++	if state == len(m.word) {
++		return true
++	}
++	for state > 0 && int(m.word[state]) != c {
++		state = m.next[state-1]
++	}
++	m.starts = m.starts[len(m.starts)-state:]
++	if int(m.word[state]) == c {
++		m.starts = append(m.starts, at)
++	}
++	return len(m.starts) == len(m.word)
++}
++
++type unescaper struct {
++	open  bool
++	start int64
++	code  string
++}
++
++func (u *unescaper) add(c byte, at int64, emit func(int, int64) bool) bool {
++	if u.code != "" {
++		if strings.IndexByte("0123456789abcdefABCDEF", c) >= 0 {
++			u.code += string(c)
++			if len(u.code) < 5 {
++				return false
++			}
++			value, _ := strconv.ParseInt(u.code[1:], 16, 32)
++			start := u.start
++			*u = unescaper{}
++			return emit(int(value), start)
++		}
++		start, code := u.start, u.code
++		*u = unescaper{}
++		found := emit(noCharacter, start)
++		for i := range len(code) {
++			found = emit(int(code[i]), start+1+int64(i)) || found
++		}
++		return u.add(c, at, emit) || found
++	}
++	switch {
++	case c == '\\':
++		u.open, u.start = true, at
++		return false
++	case u.open && c == 'u':
++		u.code = "u"
++		return false
++	case u.open && c == '/':
++		start := u.start
++		*u = unescaper{}
++		return emit('/', start)
++	case u.open:
++		start := u.start
++		*u = unescaper{}
++		return emit(noCharacter, start) || emit(int(c), at)
++	}
++	return emit(int(c), at)
++}
++
++type checkedReply struct {
++	io.Closer
++	source  io.Reader
++	plain   *matcher
++	decoded *matcher
++	escapes unescaper
++	held    []byte
++	offset  int64
++	ready   int
++	err     error
++	found   func()
++}
++
++func (c *checkedReply) Read(p []byte) (int, error) {
++	chunk := make([]byte, 32*1024)
++	for c.ready == 0 && c.err == nil {
++		n, err := c.source.Read(chunk)
++		c.check(chunk[:n])
++		if c.err == nil && err != nil {
++			c.err = err
++			c.ready = len(c.held)
++		}
++	}
++	if c.ready == 0 {
++		return 0, c.err
++	}
++	n := copy(p, c.held[:c.ready])
++	c.held = c.held[n:]
++	c.offset += int64(n)
++	c.ready -= n
++	return n, nil
++}
++
++func (c *checkedReply) check(data []byte) {
++	at := c.offset + int64(len(c.held))
++	for i, b := range data {
++		here := at + int64(i)
++		plain := c.plain.add(int(b), here)
++		decoded := c.escapes.add(b, here, c.decoded.add)
++		if plain || decoded {
++			c.held, c.ready, c.err = nil, 0, errTokenInReply
++			c.found()
++			return
++		}
++	}
++	c.held = append(c.held, data...)
++	safe := c.offset + int64(len(c.held))
++	for _, m := range []*matcher{c.plain, c.decoded} {
++		if len(m.starts) > 0 {
++			safe = min(safe, m.starts[0])
++		}
++	}
++	if c.escapes.open {
++		safe = min(safe, c.escapes.start)
++	}
++	c.ready = int(safe - c.offset)
++}
++
++func brokerReply(request *http.Request, reply *http.Response, result *transform.PipelineResult) *http.Response {
++	token := strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer ")
++	session := reply.Header.Get("Mcp-Session-Id")
++	if token == "" || strings.Contains(session, token) {
++		return nil
++	}
++	safe := &http.Response{
++		StatusCode: reply.StatusCode,
++		Proto:      "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
++		Header:        http.Header{},
++		Body:          http.NoBody,
++		ContentLength: -1,
++		Request:       request,
++	}
++	if session != "" {
++		safe.Header.Set("Mcp-Session-Id", session)
++	}
++	if reply.StatusCode == http.StatusAccepted || reply.StatusCode == http.StatusNoContent || reply.ContentLength == 0 {
++		return safe
++	}
++	for _, encoding := range reply.Header.Values("Content-Encoding") {
++		if !strings.EqualFold(strings.TrimSpace(encoding), "identity") {
++			return nil
++		}
++	}
++	kind, options, err := mime.ParseMediaType(reply.Header.Get("Content-Type"))
++	if charset := options["charset"]; err != nil || charset != "" && !strings.EqualFold(charset, "utf-8") || kind != "application/json" && kind != "text/event-stream" {
++		return nil
++	}
++	safe.Header.Set("Content-Type", kind)
++	safe.Body = &checkedReply{
++		Closer: reply.Body, source: reply.Body,
++		plain: newMatcher(token), decoded: newMatcher(token),
++		found: func() { result.StatusCode = http.StatusBadGateway },
++	}
++	return safe
++}

@@ -69,17 +69,15 @@ type process struct {
 	cmd     *exec.Cmd
 	done    chan struct{}
 	drained chan struct{}
+	logged  chan struct{}
 }
 
-func (p *process) Done() <-chan struct{} { return p.done }
+func (p *process) Done() <-chan struct{}   { return p.done }
+func (p *process) Logged() <-chan struct{} { return p.logged }
 
 func (p *process) Stop() {
 	_ = p.cmd.Process.Kill()
 	<-p.done
-	select {
-	case <-p.drained:
-	case <-time.After(time.Second):
-	}
 }
 
 type line struct {
@@ -136,11 +134,16 @@ func (l Launcher) Start(ctx context.Context, r Route, token string, until time.T
 	if err := cmd.Start(); err != nil {
 		return nil, errors.Join(err, out.Close(), confirmIn.Close())
 	}
-	p := &process{cmd: cmd, done: make(chan struct{}), drained: make(chan struct{})}
+	p := &process{cmd: cmd, done: make(chan struct{}), drained: make(chan struct{}), logged: make(chan struct{})}
 	ready := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
 		close(p.done)
+		select {
+		case <-p.drained:
+		case <-time.After(time.Second):
+		}
+		close(p.logged)
 	}()
 	go p.read(out, confirmIn, r, ready, record)
 	_, err = configIn.Write(input)

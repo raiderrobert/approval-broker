@@ -157,12 +157,14 @@ func runResponder(in io.Reader, out io.Writer) error {
 	return nil
 }
 
+var errClosed = errors.New("closed: the test call could not get through")
+
 func callTrial(port int) (string, error) {
 	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + trialTool + `","arguments":{}}}`)
-	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Post("http://127.0.0.1:"+strconv.Itoa(port)+"/trial", "application/json", bytes.NewReader(body))
 	if errors.Is(err, syscall.ECONNREFUSED) {
-		return "", errors.New("closed: the test call could not get through")
+		return "", errClosed
 	}
 	if err != nil {
 		return "", errors.New("failed: the test call was cut off")
@@ -181,6 +183,13 @@ func callTrial(port int) (string, error) {
 	return "works: " + trialAnswer, nil
 }
 
+func stillClosed(port int) error {
+	if _, err := callTrial(port); !errors.Is(err, errClosed) {
+		return errors.New("the proxy kept running")
+	}
+	return nil
+}
+
 func (t trial) selfTest(ctx context.Context) error {
 	access, err := t.Open(ctx, "trial", []byte(trialSecret))
 	if err != nil {
@@ -195,8 +204,5 @@ func (t trial) selfTest(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if _, err := callTrial(t.port); err == nil {
-		return errors.New("the proxy kept running")
-	}
-	return nil
+	return stillClosed(t.port)
 }

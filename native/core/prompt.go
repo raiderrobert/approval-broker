@@ -65,12 +65,31 @@ func (m MacPrompter) Seal(ctx context.Context, level string, key []byte) ([]byte
 	return m.run(ctx, key, "seal", level)
 }
 
+var plainLetters = []*unicode.RangeTable{unicode.Latin, unicode.Greek, unicode.Cyrillic, unicode.Han, unicode.Hiragana, unicode.Katakana}
+
+func plain(r rune) bool {
+	switch {
+	case r > ' ' && r <= '~':
+		return true
+	case r >= '\uac00' && r <= '\ud7a3':
+		return true
+	case unicode.IsLetter(r) && r <= '\uffff':
+		return unicode.In(r, plainLetters...)
+	}
+	return strings.ContainsRune("\u2013\u2014\u2018\u2019\u201c\u201d\u2026\u3001\u3002", r)
+}
+
 func Clean(reason string) string {
 	text := strings.Map(func(r rune) rune {
-		if r == unicode.ReplacementChar || unicode.In(r, unicode.C, unicode.Z) || !unicode.IsPrint(r) {
+		switch {
+		case unicode.In(r, unicode.M):
+			return -1
+		case unicode.In(r, unicode.C, unicode.Z):
 			return ' '
+		case plain(r):
+			return r
 		}
-		return r
+		return '?'
 	}, reason)
 	runes := []rune(strings.Join(strings.Fields(text), " "))
 	return string(runes[:min(len(runes), 100)])

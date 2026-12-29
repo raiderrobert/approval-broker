@@ -50,6 +50,31 @@ func TestSealedFileHidesTheSecret(t *testing.T) {
 	}
 }
 
+func TestSignInLinkIsNotAnArgument(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "seen")
+	browser := exec.Command("/bin/sh", "-c", `{ /bin/ps -ww -o command= -p $$; echo "input:"; /bin/cat; } > "$0"`, file)
+	const link = "https://accounts.example.invalid/?client_id=link-canary"
+	if err := openLink(browser, link); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(file)
+	before, after, found := strings.Cut(string(data), "input:\n")
+	if err != nil || !found || strings.Contains(before, "canary") || strings.Contains(strings.Join(browser.Args, " "), "canary") || after != link {
+		t.Fatal(string(data), err)
+	}
+}
+
+func TestOnlyWebLinksAreOpened(t *testing.T) {
+	for _, link := range []string{"", "file:///private/var/empty", "http://example.invalid/", "made-up:x", "https:", "/private/var/empty"} {
+		if _, err := prompt(t, []byte(link), "browse"); err == nil {
+			t.Fatal("opened", link)
+		}
+	}
+	if _, err := prompt(t, nil, "browse", "https://example.invalid/"); err == nil {
+		t.Fatal("took the link as an argument")
+	}
+}
+
 func TestPromptProgramIsHardened(t *testing.T) {
 	out, err := exec.Command("/usr/bin/codesign", "-dv", "../dist/presence").CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "runtime") {
@@ -88,5 +113,11 @@ func TestAdminCommandsNeedRoot(t *testing.T) {
 		if err := run(args); err == nil || err.Error() != usage {
 			t.Fatal(args, err)
 		}
+	}
+}
+
+func TestRootEndsAccessOnItsOwnSocket(t *testing.T) {
+	if endSocket(0) != stateDir+"/"+admin || endSocket(501) != agent {
+		t.Fatal(endSocket(0), endSocket(501))
 	}
 }

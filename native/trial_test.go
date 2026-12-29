@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -171,10 +175,15 @@ func TestStopSignalEndsAccessAtOnceWithIdleClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	agent, err1 := core.Listen(filepath.Join(dir, "agent"), os.Getuid())
-	admin, err2 := core.Listen(filepath.Join(dir, "admin"), os.Getuid())
+	agent, err1 := core.Listen(filepath.Join(dir, "agent"), agentMode)
+	admin, err2 := core.Listen(filepath.Join(dir, "admin"), adminMode)
 	if err := errors.Join(err1, err2); err != nil {
 		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"agent": 0o666, "admin": 0o600} {
+		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Mode().Perm() != mode {
+			t.Fatal(name, info, err)
+		}
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- host(r.store, r.Broker, os.Getuid(), admin, agent) }()
@@ -198,5 +207,27 @@ func TestStopSignalEndsAccessAtOnceWithIdleClient(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("the service did not stop")
+	}
+}
+
+func TestTrialCallAcceptsOnlyItsOwnAnswer(t *testing.T) {
+	var followed atomic.Bool
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		followed.Store(true)
+		_, _ = io.WriteString(w, `{"result":{"content":[{"text":"`+trialAnswer+`"}]}}`)
+	}))
+	defer other.Close()
+	first := httptest.NewServer(http.RedirectHandler(other.URL, http.StatusTemporaryRedirect))
+	defer first.Close()
+	port := first.Listener.Addr().(*net.TCPAddr).Port
+	if text, err := callTrial(port); err == nil || errors.Is(err, errClosed) || followed.Load() {
+		t.Fatal("followed a redirect", text, err)
+	}
+	if stillClosed(port) == nil {
+		t.Fatal("an answering port counted as closed")
+	}
+	first.Close()
+	if err := stillClosed(port); err != nil {
+		t.Fatal(err)
 	}
 }

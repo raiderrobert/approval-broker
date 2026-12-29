@@ -1,4 +1,3 @@
-.source.*/
+/.cache/
 /dist/
-/upstream.tgz
 .DS_Store

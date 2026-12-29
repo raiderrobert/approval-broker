@@ -3,12 +3,6 @@ set -eu
 cd "$(dirname "$0")"
 umask 077
 root=$PWD
-commit=a6e4d22930bbc34ebde7d9755f7185540e04cfe1
-export GOTOOLCHAIN=go1.27.5
-case $(go version) in
-    "go version $GOTOOLCHAIN "*) ;;
-    *) echo "Building needs $GOTOOLCHAIN. Go 1.21 or later downloads it when needed." >&2; exit 1 ;;
-esac
 
 quote() {
     printf "'"
@@ -16,53 +10,22 @@ quote() {
     printf "'"
 }
 
-if [ ! -f upstream.tgz ]; then
-    curl -fsSL "https://codeload.github.com/paradigmxyz/iron-proxy/tar.gz/$commit" -o upstream.tgz
-fi
-printf '%s\n' 'b6e743ccc767eca0c20017edbddbcfc9234f393a33d22b0c4c41b6ec3a66b73f  upstream.tgz' | shasum -a 256 -c -
-work=$(mktemp -d "$PWD/.source.XXXXXX")
-trap 'rm -rf "$work"' EXIT
+for name in build compile install uninstall; do sh -n "$name"; done
 rm -rf dist
-mkdir dist
-tar xzf upstream.tgz -C "$work" --strip-components=1
-(
-    cd "$work"
-    patch -s -p1 < "$root/iron.patch"
-    go test -count=1 -p 1 -timeout 300s ./internal/proxy ./internal/mcp
-    go build -trimpath -buildvcs=false -o "$root/dist/approval-proxy" ./cmd/iron-proxy
-)
-(cd native && go build -trimpath -buildvcs=false -o ../dist/approval .)
-swiftc -O Presence.swift -o dist/presence
-for name in approval approval-proxy presence; do
-    codesign -f -s - -o runtime "dist/$name" 2>/dev/null
-done
-cp uninstall dist/uninstall
-sh -n uninstall
-sh -n install.in
-(
-    cd native
-    test -z "$(gofmt -l .)"
-    go vet ./...
-    go test -count=1 -race -p 1 -timeout 300s ./...
-)
-(cd dist && shasum -a 256 approval approval-proxy presence uninstall) > "$work/hashes"
-{ printf 'source='; quote "$root/dist"; echo; } > "$work/source"
-(
-    cd "$work"
-    sed -e '/^@HASHES@$/{
-r hashes
-d
-}' -e '/^source=@SOURCE@$/{
-r source
-d
-}' "$root/install.in"
-) > dist/install
-sh -n dist/install
-installer=$(shasum -a 256 dist/install | cut -d' ' -f1)
+sh compile "$root" "$root/.cache" "$root/dist" test
 echo
-(cd dist && shasum -a 256 approval approval-proxy presence uninstall install)
+echo 'The build and all tests passed.'
+if [ "$(git rev-parse --show-prefix 2>/dev/null || echo none)" ] || [ -n "$(git status --porcelain)" ]; then
+    echo 'To get an install command, commit your changes in a git clone of this project and build again.'
+    exit
+fi
+git -c tar.umask=0022 -c core.autocrlf=false archive --format=tar -o dist/source.tar HEAD
+hash=$(shasum -a 256 dist/source.tar | cut -d' ' -f1)
 cat <<COMMAND
 
+Source archive for commit $(git rev-parse HEAD)
+SHA-256 $hash
+
 To install:
-/usr/bin/sudo /bin/sh -c 'set -e; PATH=/usr/bin:/bin:/usr/sbin:/sbin; umask 077; d=\$(mktemp -d /private/var/root/approval-get.XXXXXXXX); trap "rm -rf \$d" EXIT; cat "\$1" > \$d/install; echo "$installer  \$d/install" | shasum -a 256 -c -; sh \$d/install' sh $(quote "$root/dist/install")
+/usr/bin/sudo /bin/sh -c 'set -e; PATH=/usr/bin:/bin:/usr/sbin:/sbin; umask 077; d=\$(mktemp -d /private/var/root/approval-get.XXXXXXXX); trap "rm -rf \$d" EXIT; cat "\$1" > \$d/source.tar; echo "$hash  \$d/source.tar" | shasum -a 256 -c -; mkdir \$d/source; tar -xf \$d/source.tar -C \$d/source; env -i PATH=\$PATH SUDO_UID=\$SUDO_UID /bin/sh \$d/source/install' sh $(quote "$root/dist/source.tar")
 COMMAND

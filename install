@@ -3,7 +3,7 @@ set -eu
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 umask 077
 
-source=@SOURCE@
+source=$(cd "$(dirname "$0")" && pwd)
 programs=/Library/ApprovalService
 state=/private/var/db/approval-service
 sockets=/private/var/run/approval-service
@@ -17,11 +17,7 @@ fail() {
     exit 1
 }
 
-main() {
-    [ "$(id -u)" = 0 ] || fail 'Run this with sudo.'
-    person=${SUDO_UID:-0}
-    [ "$person" -ge 501 ] && [ "$(stat -f %u /dev/console)" = "$person" ] || fail 'Run this with sudo from your own active Mac session.'
-    cd /
+check() {
     for path in "$programs" "$state" "$sockets" "$plist"; do
         if [ -e "$path" ] || [ -L "$path" ]; then fail "$path already exists. Nothing was installed."; fi
     done
@@ -46,24 +42,34 @@ main() {
         id=$((id - 1))
         [ "$id" -ge 450 ] || fail 'No free account number. Nothing was installed.'
     done
+}
+
+main() {
+    [ "$(id -u)" = 0 ] || fail 'Run this with sudo.'
+    person=${SUDO_UID:-0}
+    [ "$person" -ge 501 ] && [ "$(stat -f %u /dev/console)" = "$person" ] || fail 'Run this with sudo from your own active Mac session.'
+    case $source in
+        "$staging"/*) ;;
+        *) fail "Use the install command that ./build prints. This folder can be changed by other programs, so nothing was installed." ;;
+    esac
+    cd /
+    check
 
     work=$(mktemp -d "$staging/approval-install.XXXXXXXX")
     trap 'rm -rf "$work"' EXIT
     trap 'exit 1' HUP INT TERM
-    for name in uninstall approval approval-proxy presence; do
-        cat "$source/$name" > "$work/$name"
-    done
-    (cd "$work" && shasum -a 256 -c - <<'HASHES') || fail 'A file does not match the reviewed version. Nothing was installed.'
-@HASHES@
-HASHES
+    echo 'Downloading and building. This takes a few minutes.'
+    sh "$source/compile" "$source" "$work/cache" "$work/out" || fail 'The build failed. Nothing was installed.'
+    cat "$source/uninstall" > "$work/out/uninstall"
+    check
 
     created=
     trap '' HUP INT TERM
-    trap 'result=$?; if [ "$result" != 0 ]; then echo "Install failed. Removing only what it added." >&2; sh "$work/uninstall" --only "$created" || true; fi; rm -rf "$work"' EXIT
+    trap 'result=$?; if [ "$result" != 0 ]; then echo "Install failed. Removing only what it added." >&2; sh "$work/out/uninstall" --only "$created" || true; fi; rm -rf "$work"' EXIT
     mkdir "$programs"
     created="$created programs"
     for name in uninstall approval approval-proxy presence; do
-        cat "$work/$name" > "$programs/$name"
+        cat "$work/out/$name" > "$programs/$name"
     done
     chown -R root:wheel "$programs"
     chmod 755 "$programs" "$programs"/*

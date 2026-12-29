@@ -85,7 +85,7 @@ main() {
         done
         echo 'This removes the approval service, its settings and log, and every saved sign-in.'
         echo 'It cannot be undone. You would need to sign in to Google again after a new install.'
-        echo 'It does not cancel access at Google. To do that, stop here and first run:'
+        echo 'It does not cancel access at Google. To do that, stop here and first run this with a Google level:'
         echo "  $programs/approval revoke LEVEL"
         printf 'Type remove to continue: '
         read -r answer || answer=

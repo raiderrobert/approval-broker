@@ -21,8 +21,9 @@ type fakeRun struct {
 	done chan struct{}
 }
 
-func (f *fakeRun) Stop()                 { f.once.Do(func() { close(f.done) }) }
-func (f *fakeRun) Done() <-chan struct{} { return f.done }
+func (f *fakeRun) Stop()                   { f.once.Do(func() { close(f.done) }) }
+func (f *fakeRun) Done() <-chan struct{}   { return f.done }
+func (f *fakeRun) Logged() <-chan struct{} { return f.done }
 
 type fakeProvider struct {
 	life    time.Duration
@@ -101,6 +102,7 @@ func (r *rig) set(s State) {
 }
 
 func (r *rig) log() string {
+	r.journal.settle(context.Background())
 	data, err := os.ReadFile(r.store.Path("audit.jsonl"))
 	if err != nil {
 		r.t.Fatal(err)
@@ -192,7 +194,7 @@ func TestAgentsCannotEnroll(t *testing.T) {
 	defer os.RemoveAll(dir)
 	listen := func(name string, users []int, verbs []string) string {
 		path := filepath.Join(dir, name)
-		l, err := Listen(path, os.Getuid())
+		l, err := Listen(path, 0o600)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -332,19 +334,28 @@ func TestStopsAskingAfterThreeRefusals(t *testing.T) {
 	if len(r.prompter.prompts) != 3 {
 		t.Fatal("prompts:", len(r.prompter.prompts))
 	}
-	for _, s := range []State{{}, unlocked, {Open: true, ID: "2"}} {
+	for _, s := range []State{{}, unlocked, {Locked: true}, unlocked, {Open: true, ID: "2"}} {
 		r.set(s)
 		r.look()
 		_ = r.Request("sample-read", "reason", nil)
 	}
 	if len(r.prompter.prompts) != 3 {
-		t.Fatal("asked again without an unlock")
+		t.Fatal("asked again after a lock")
 	}
-	r.set(State{Locked: true})
-	r.look()
-	r.set(State{Open: true, ID: "2"})
+	r.rest = 0
+	_ = r.Request("sample-read", "reason", nil)
+	r.rest = refusalRest
+	_ = r.Request("sample-read", "reason", nil)
 	r.prompter.refuse = false
 	r.open()
+	r.End("ended by request")
+	r.prompter.refuse = true
+	for range 5 {
+		_ = r.Request("sample-read", "reason", nil)
+	}
+	if len(r.prompter.prompts) != 9 {
+		t.Fatal("wrong count after a wait and an approval", len(r.prompter.prompts))
+	}
 }
 
 func TestOneMinuteBetweenPrompts(t *testing.T) {
@@ -366,7 +377,7 @@ func TestStopIsImmediateWithIdleClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	l, err := Listen(filepath.Join(dir, "s"), os.Getuid())
+	l, err := Listen(filepath.Join(dir, "s"), 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -385,6 +396,52 @@ func TestStopIsImmediateWithIdleClient(t *testing.T) {
 	}
 	if r.Request("sample-read", "reason", nil) == nil {
 		t.Fatal("opened while stopping")
+	}
+}
+
+func TestSilentConnectionsDoNotDelayEnd(t *testing.T) {
+	r := newRig(t)
+	dir, err := os.MkdirTemp("/tmp", "ap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	listen := func(name string, verbs []string) string {
+		path := filepath.Join(dir, name)
+		l, err := Listen(path, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go r.Serve(l, []int{os.Getuid()}, verbs)
+		return path
+	}
+	agent, admin := listen("agent", AgentVerbs), listen("admin", AdminVerbs)
+	crowd := func() []net.Conn {
+		var conns []net.Conn
+		for range 16 {
+			c, err := net.Dial("unix", agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() })
+			conns = append(conns, c)
+		}
+		time.Sleep(50 * time.Millisecond)
+		return conns
+	}
+	for name, path := range map[string]string{"root only": admin, "agents": agent} {
+		r.open()
+		crowd()
+		limit := time.Second
+		if path == admin {
+			limit = 200 * time.Millisecond
+		}
+		began := time.Now()
+		reply, err := Send(path, Message{Verb: "end"})
+		if took := time.Since(began); err != nil || !reply.OK || !closed(r.provider.run) || took > limit {
+			t.Fatal(name, reply, err, took)
+		}
 	}
 }
 
@@ -467,6 +524,93 @@ func TestRevokeRemovesEverythingOnlyWhenConfirmed(t *testing.T) {
 	}
 }
 
+func TestPromptTextStaysOnItsLine(t *testing.T) {
+	for given, want := range map[string]string{
+		"find the invoice from May":                                      "find the invoice from May",
+		"r\u00e9sum\u00e9 \u201cdraft\u201d":                             "r\u00e9sum\u00e9 \u201cdraft\u201d",
+		"\u8bf7\u6c42 \uc694\uccad \u0437\u0430\u043f\u0440\u043e\u0441": "\u8bf7\u6c42 \uc694\uccad \u0437\u0430\u043f\u0440\u043e\u0441",
+		"a" + strings.Repeat("\u0335\u0301\u20dd\u0489", 40) + "b":       "ab",
+		"a\ufe0f\U000e0100b":                                             "ab",
+		"a\u2028b\r\n\tc\u202ed":                                         "a b c d",
+		"a\u200bb\u3164c":                                                "a b?c",
+		"\ufdfd \u2e3b \U00012031 \U0001f468 \u0e01 \u1112\u1161":        "? ? ? ? ? ??",
+		"\xff": "?",
+	} {
+		if got := Clean(given); got != want {
+			t.Errorf("%+q became %+q, not %+q", given, got, want)
+		}
+	}
+}
+
+func TestRepeatedRefusalsShareOneLine(t *testing.T) {
+	r := newRig(t)
+	lines := func() int { return strings.Count(r.log(), "\n") }
+	if err := r.store.Remove("sealed-sample-write"); err != nil {
+		t.Fatal(err)
+	}
+	before := lines()
+	for range 500 {
+		_ = r.Request("unknown", "reason", nil)
+		_ = r.Request("sample-write", "reason", nil)
+		_ = r.Revoke("sample-write")
+	}
+	if added := lines() - before; added != 3 {
+		t.Fatal("lines added:", added)
+	}
+	r.prompter.refuse = true
+	for range 2 {
+		_ = r.Request("sample-read", "reason", nil)
+	}
+	if n := strings.Count(r.log(), `"why":"not approved"`); n != 2 {
+		t.Fatal("a refused prompt is missing", n)
+	}
+	r.prompter.refuse = false
+	r.open()
+	before = lines()
+	for range 500 {
+		if err := r.provider.record(Row{"decision": "deny", "tool": "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		if err := r.provider.record(Row{"decision": "allow", "tool": "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if added := lines() - before; added != 4 {
+		t.Fatal("lines added for calls:", added)
+	}
+	r.repeats.window = 0
+	r.repeats.mu.Lock()
+	kinds := len(r.repeats.seen)
+	r.repeats.mu.Unlock()
+	before = lines()
+	if r.repeats.flush(false); lines()-before != kinds {
+		t.Fatal(kinds, r.log())
+	}
+	if n := strings.Count(r.log(), `"repeats":499`); n != 4 {
+		t.Fatal("wrong counts", r.log())
+	}
+	before = lines()
+	if r.repeats.flush(true); lines() != before {
+		t.Fatal("counted twice")
+	}
+}
+
+func TestManyKindsOfRefusalStayWithinTheLimit(t *testing.T) {
+	r := newRig(t)
+	before := strings.Count(r.log(), "\n")
+	for n := range 5000 {
+		if err := r.repeats.record("refused", "", Row{"why": n}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r.Stop()
+	if added := strings.Count(r.log(), "\n") - before; added != repeatKinds+2 || !strings.Contains(r.log(), `"repeats":4979`) {
+		t.Fatal(added)
+	}
+}
+
 func TestLiveSwitch(t *testing.T) {
 	r := newRig(t)
 	r.provider.live = true
@@ -536,7 +680,7 @@ func TestMalformedMessages(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "s")
-	l, err := Listen(path, os.Getuid())
+	l, err := Listen(path, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -31,11 +31,17 @@ const (
 	account  = "_approvalproxy"
 )
 
+const (
+	adminMode = 0o600
+	agentMode = 0o666
+)
+
 const usage = `Usage:
   approval request LEVEL 'reason' [minutes]
   approval status | end | revoke LEVEL
   approval call
 With sudo:
+  approval end
   approval signin LEVEL [--change-client]
   approval trial
   approval live on|off`
@@ -81,11 +87,11 @@ func serve() error {
 	if err := errors.Join(os.Lchown(sockets, 0, 0), os.Chmod(sockets, 0o755)); err != nil {
 		return err
 	}
-	adminSocket, err := core.Listen(store.Path(admin), 0)
+	adminSocket, err := core.Listen(store.Path(admin), adminMode)
 	if err != nil {
 		return err
 	}
-	agentSocket, err := core.Listen(agent, settings.UID)
+	agentSocket, err := core.Listen(agent, agentMode)
 	if err != nil {
 		return err
 	}
@@ -153,6 +159,11 @@ func client(store *core.Store, change bool) (google.Client, error) {
 	return c, store.Write("google-client.json", data)
 }
 
+func openLink(browser *exec.Cmd, link string) error {
+	browser.Stdin = strings.NewReader(link)
+	return browser.Run()
+}
+
 func signin(level string, change bool) error {
 	store, err := core.OpenStore(stateDir, 0)
 	if err != nil {
@@ -175,11 +186,11 @@ func signin(level string, change bool) error {
 	ctx, done := context.WithTimeout(stop, 5*time.Minute)
 	defer done()
 	secret, err := google.New(mcpproxy.Launcher{}).SignIn(ctx, level, c, func(link string) error {
-		cmd, err := core.InSession(ctx, settings.UID, "/usr/bin/open", link)
+		cmd, err := core.InSession(ctx, settings.UID, programs+"presence", "browse")
 		if err != nil {
 			return err
 		}
-		return cmd.Run()
+		return openLink(cmd, link)
 	})
 	if err != nil {
 		return err
@@ -200,6 +211,13 @@ func send(path string, m core.Message, done string) error {
 	}
 	fmt.Println(done)
 	return nil
+}
+
+func endSocket(uid int) string {
+	if uid == 0 {
+		return stateDir + "/" + admin
+	}
+	return agent
 }
 
 func run(args []string) error {
@@ -235,8 +253,10 @@ func run(args []string) error {
 			fmt.Println(text)
 		}
 		return err
-	case (verb == "status" || verb == "end") && len(rest) == 0:
+	case verb == "status" && len(rest) == 0:
 		return send(agent, core.Message{Verb: verb}, "")
+	case verb == "end" && len(rest) == 0:
+		return send(endSocket(os.Geteuid()), core.Message{Verb: verb}, "")
 	case verb == "revoke" && len(rest) == 1:
 		return send(agent, core.Message{Verb: verb, Level: rest[0]}, "")
 	case verb == "request" && (len(rest) == 2 || len(rest) == 3):

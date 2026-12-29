@@ -1,0 +1,77 @@
+#!/bin/sh
+set -eu
+if [ "${1:-}" != clean ]; then
+    exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/sh "$0" clean "$@"
+fi
+source=$2
+cache=$3
+out=$4
+tests=${5:-}
+umask 077
+
+tools=/Library/Developer/CommandLineTools
+commit=a6e4d22930bbc34ebde7d9755f7185540e04cfe1
+iron=b6e743ccc767eca0c20017edbddbcfc9234f393a33d22b0c4c41b6ec3a66b73f
+go_arm64=fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0
+go_amd64=830cfc7aa9cac957f03908131bee2a0e0e5d5b22f1596e2b5dcdd8740e1ee597
+
+fail() {
+    echo "$1" >&2
+    exit 1
+}
+
+fetch() {
+    if [ ! -e "$cache/$1" ]; then
+        curl -q -fsSL --proto '=https' --proto-redir '=https' -o "$cache/$1.part" "$3"
+        mv "$cache/$1.part" "$cache/$1"
+    fi
+    if [ "$(shasum -a 256 < "$cache/$1" | cut -d' ' -f1)" != "$2" ]; then
+        rm -f "$cache/$1"
+        fail "$1 does not match its expected SHA-256. It was deleted."
+    fi
+}
+
+only_root_can_change() {
+    changeable=$(find "$@" ! -type l \( ! -user root -o -perm -002 -o -perm -020 ! -group wheel \) -print) || return 1
+    [ -z "$changeable" ]
+}
+
+[ -x "$tools/usr/bin/swiftc" ] || fail 'Install the Xcode command line tools first: xcode-select --install'
+only_root_can_change /Library /Library/Developer -maxdepth 0 && only_root_can_change "$tools" ||
+    fail "Programs other than root can change $tools. Reinstall the Xcode command line tools."
+
+case $(uname -m) in
+    arm64) chip=arm64 go=$go_arm64 ;;
+    x86_64) chip=amd64 go=$go_amd64 ;;
+    *) fail 'This Mac has an unknown kind of processor.' ;;
+esac
+mkdir -p "$cache" "$out"
+fetch go.tgz "$go" "https://go.dev/dl/go1.27.5.darwin-$chip.tar.gz"
+fetch iron-proxy.tgz "$iron" "https://codeload.github.com/paradigmxyz/iron-proxy/tar.gz/$commit"
+
+rm -rf "$cache/go" "$cache/iron-proxy" "$cache/tmp"
+mkdir -p "$cache/iron-proxy" "$cache/tmp" "$cache/home"
+tar -xzf "$cache/go.tgz" -C "$cache"
+tar -xzf "$cache/iron-proxy.tgz" -C "$cache/iron-proxy" --strip-components=1
+
+export HOME="$cache/home" TMPDIR="$cache/tmp" PATH="$cache/go/bin:$PATH"
+export DEVELOPER_DIR="$tools" SDKROOT="$tools/SDKs/MacOSX.sdk"
+export CC="$tools/usr/bin/clang" CXX="$tools/usr/bin/clang++"
+export GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOFLAGS='-mod=readonly -modcacherw'
+export GOPATH="$cache/gopath" GOMODCACHE="$cache/modules" GOCACHE="$cache/objects"
+
+(cd "$cache/iron-proxy" && patch -s -p1 < "$source/iron.patch" && go build -trimpath -buildvcs=false -o "$out/approval-proxy" ./cmd/iron-proxy)
+(cd "$source/native" && go build -trimpath -buildvcs=false -o "$out/approval" .)
+"$tools/usr/bin/swiftc" -O "$source/Presence.swift" -module-cache-path "$cache/swift" -o "$out/presence"
+for name in approval approval-proxy presence; do
+    codesign -f -s - -o runtime "$out/$name" 2>/dev/null || fail "$name could not be signed."
+done
+
+if [ "$tests" = test ]; then
+    export TMPDIR=/private/tmp
+    (cd "$cache/iron-proxy" && go test -count=1 -p 1 -timeout 300s ./internal/proxy ./internal/mcp)
+    cd "$source/native"
+    [ -z "$(gofmt -l .)" ] || fail 'Run gofmt on the Go files.'
+    go vet ./...
+    go test -count=1 -race -p 1 -timeout 300s ./...
+fi

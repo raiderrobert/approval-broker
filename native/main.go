@@ -36,6 +36,7 @@ const usage = `Usage:
   approval status | end | revoke LEVEL
   approval call
 With sudo:
+  approval end
   approval signin LEVEL [--change-client]
   approval trial
   approval live on|off`
@@ -202,6 +203,13 @@ func send(path string, m core.Message, done string) error {
 	return nil
 }
 
+func endSocket(uid int) string {
+	if uid == 0 {
+		return stateDir + "/" + admin
+	}
+	return agent
+}
+
 func run(args []string) error {
 	verb, rest := "", []string{}
 	if len(args) > 0 {
@@ -235,8 +243,10 @@ func run(args []string) error {
 			fmt.Println(text)
 		}
 		return err
-	case (verb == "status" || verb == "end") && len(rest) == 0:
+	case verb == "status" && len(rest) == 0:
 		return send(agent, core.Message{Verb: verb}, "")
+	case verb == "end" && len(rest) == 0:
+		return send(endSocket(os.Geteuid()), core.Message{Verb: verb}, "")
 	case verb == "revoke" && len(rest) == 1:
 		return send(agent, core.Message{Verb: verb, Level: rest[0]}, "")
 	case verb == "request" && (len(rest) == 2 || len(rest) == 3):

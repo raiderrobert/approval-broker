@@ -388,6 +388,52 @@ func TestStopIsImmediateWithIdleClient(t *testing.T) {
 	}
 }
 
+func TestSilentConnectionsDoNotDelayEnd(t *testing.T) {
+	r := newRig(t)
+	dir, err := os.MkdirTemp("/tmp", "ap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	listen := func(name string, verbs []string) string {
+		path := filepath.Join(dir, name)
+		l, err := Listen(path, os.Getuid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		go r.Serve(l, []int{os.Getuid()}, verbs)
+		return path
+	}
+	agent, admin := listen("agent", AgentVerbs), listen("admin", AdminVerbs)
+	crowd := func() []net.Conn {
+		var conns []net.Conn
+		for range 16 {
+			c, err := net.Dial("unix", agent)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { c.Close() })
+			conns = append(conns, c)
+		}
+		time.Sleep(50 * time.Millisecond)
+		return conns
+	}
+	for name, path := range map[string]string{"root only": admin, "agents": agent} {
+		r.open()
+		crowd()
+		limit := time.Second
+		if path == admin {
+			limit = 200 * time.Millisecond
+		}
+		began := time.Now()
+		reply, err := Send(path, Message{Verb: "end"})
+		if took := time.Since(began); err != nil || !reply.OK || !closed(r.provider.run) || took > limit {
+			t.Fatal(name, reply, err, took)
+		}
+	}
+}
+
 func TestEndExpiryAndProviderLife(t *testing.T) {
 	r := newRig(t)
 	r.open()

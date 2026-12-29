@@ -29,7 +29,9 @@ type Reply struct {
 }
 
 var AgentVerbs = []string{"request", "status", "end", "revoke"}
-var AdminVerbs = []string{"enroll", "live"}
+var AdminVerbs = []string{"enroll", "live", "end"}
+
+const firstMessageWait = 500 * time.Millisecond
 
 func peer(c net.Conn) (int, error) {
 	u, ok := c.(*net.UnixConn)
@@ -93,7 +95,7 @@ func (b *Broker) handle(c net.Conn, users []int, verbs []string) {
 	if err != nil || !slices.Contains(users, uid) {
 		return
 	}
-	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = c.SetDeadline(time.Now().Add(firstMessageWait))
 	line, err := bufio.NewReader(io.LimitReader(c, 32768)).ReadBytes('\n')
 	if err != nil {
 		return

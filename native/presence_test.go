@@ -90,3 +90,9 @@ func TestAdminCommandsNeedRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestRootEndsAccessOnItsOwnSocket(t *testing.T) {
+	if endSocket(0) != stateDir+"/"+admin || endSocket(501) != agent {
+		t.Fatal(endSocket(0), endSocket(501))
+	}
+}

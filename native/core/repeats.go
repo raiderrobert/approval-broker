@@ -20,22 +20,21 @@ type repeated struct {
 }
 
 type repeats struct {
-	mu     sync.Mutex
-	store  *Store
-	window time.Duration
-	since  time.Time
-	seen   map[string]*repeated
-	order  []*repeated
+	mu      sync.Mutex
+	journal *journal
+	window  time.Duration
+	since   time.Time
+	seen    map[string]*repeated
+	order   []*repeated
 }
 
-// record writes the first refusal of each kind at once and only counts the
-// rest, so refusals add a limited number of lines per window.
+// record queues the first refusal of each kind at once and only counts the
+// rest, so refusals add a limited number of lines per window. It never waits
+// for the disk.
 func (r *repeats) record(event, level string, row Row) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err := r.flushLocked(false); err != nil {
-		return err
-	}
+	r.flushLocked(false)
 	key, err := json.Marshal([]any{event, level, row})
 	if err != nil {
 		return err
@@ -54,34 +53,26 @@ func (r *repeats) record(event, level string, row Row) error {
 	known := &repeated{event: event, level: level, row: maps.Clone(row)}
 	r.seen[name] = known
 	r.order = append(r.order, known)
-	err = r.store.Record(event, level, row)
-	if err != nil {
-		known.extra++
-	}
-	return err
+	r.journal.add(event, level, row, nil)
+	return nil
 }
 
-func (r *repeats) flush(all bool) error {
+func (r *repeats) flush(all bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.flushLocked(all)
+	r.flushLocked(all)
 }
 
-func (r *repeats) flushLocked(all bool) error {
+func (r *repeats) flushLocked(all bool) {
 	if len(r.seen) == 0 || !all && time.Since(r.since) < r.window {
-		return nil
+		return
 	}
-	for len(r.order) > 0 {
-		known := r.order[0]
+	for _, known := range r.order {
 		if known.extra > 0 {
 			row := Row{"repeats": known.extra, "since": r.since.UTC().Format(time.RFC3339)}
 			maps.Copy(row, known.row)
-			if err := r.store.Record(known.event, known.level, row); err != nil {
-				return err
-			}
+			r.journal.add(known.event, known.level, row, nil)
 		}
-		r.order = r.order[1:]
 	}
 	r.seen, r.order = nil, nil
-	return nil
 }

@@ -156,6 +156,7 @@ func TestTokenStaysInTheServiceAndAccessEndsAtLock(t *testing.T) {
 	if call() != 0 || b.Status() != "closed" {
 		t.Fatal("still reachable after a lock")
 	}
+	b.Stop()
 	log, err := store.Read("audit.jsonl")
 	if err != nil || !strings.Contains(string(log), `"cause":"locked"`) || !strings.Contains(string(log), `"step":"sent"`) || strings.Contains(string(log), "token") {
 		t.Fatal(string(log), err)

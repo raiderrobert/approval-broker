@@ -21,8 +21,9 @@ type fakeRun struct {
 	done chan struct{}
 }
 
-func (f *fakeRun) Stop()                 { f.once.Do(func() { close(f.done) }) }
-func (f *fakeRun) Done() <-chan struct{} { return f.done }
+func (f *fakeRun) Stop()                   { f.once.Do(func() { close(f.done) }) }
+func (f *fakeRun) Done() <-chan struct{}   { return f.done }
+func (f *fakeRun) Logged() <-chan struct{} { return f.done }
 
 type fakeProvider struct {
 	life    time.Duration
@@ -101,6 +102,7 @@ func (r *rig) set(s State) {
 }
 
 func (r *rig) log() string {
+	r.journal.settle(context.Background())
 	data, err := os.ReadFile(r.store.Path("audit.jsonl"))
 	if err != nil {
 		r.t.Fatal(err)
@@ -583,15 +585,15 @@ func TestRepeatedRefusalsShareOneLine(t *testing.T) {
 	kinds := len(r.repeats.seen)
 	r.repeats.mu.Unlock()
 	before = lines()
-	if err := r.repeats.flush(false); err != nil || lines()-before != kinds {
-		t.Fatal(err, kinds, r.log())
+	if r.repeats.flush(false); lines()-before != kinds {
+		t.Fatal(kinds, r.log())
 	}
 	if n := strings.Count(r.log(), `"repeats":499`); n != 4 {
 		t.Fatal("wrong counts", r.log())
 	}
 	before = lines()
-	if err := r.repeats.flush(true); err != nil || lines() != before {
-		t.Fatal("counted twice", err)
+	if r.repeats.flush(true); lines() != before {
+		t.Fatal("counted twice")
 	}
 }
 

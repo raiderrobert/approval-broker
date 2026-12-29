@@ -9,9 +9,13 @@ import (
 	"time"
 )
 
+// Running is one open connection. Stop returns once nothing more can be sent
+// and never waits for the log. Done closes at that same moment. Logged closes
+// later, once its last log lines are written or have had a second to be.
 type Running interface {
 	Stop()
 	Done() <-chan struct{}
+	Logged() <-chan struct{}
 }
 
 type Access struct {
@@ -31,14 +35,18 @@ type Provider interface {
 const (
 	refusalLimit = 3
 	refusalRest  = time.Hour
+	lastLines    = 3 * time.Second
 )
 
+// Broker decides what opens and ends. Nothing may touch the disk while mu is
+// held, because the lock check needs mu every second.
 type Broker struct {
 	store     *Store
 	prompter  Prompter
 	providers []Provider
 	session   func() State
 	gap       time.Duration
+	journal   *journal
 	repeats   *repeats
 
 	mu       sync.Mutex
@@ -56,7 +64,10 @@ type Broker struct {
 }
 
 func NewBroker(store *Store, prompter Prompter, session func() State, providers ...Provider) *Broker {
-	return &Broker{store: store, prompter: prompter, providers: providers, session: session, gap: time.Minute, rest: refusalRest, repeats: &repeats{store: store, window: repeatWindow}}
+	b := &Broker{store: store, prompter: prompter, providers: providers, session: session, gap: time.Minute, rest: refusalRest}
+	b.journal = &journal{store: store, failed: func() { b.End("log failure") }}
+	b.repeats = &repeats{journal: b.journal, window: repeatWindow}
+	return b
 }
 
 func (b *Broker) provider(level string) Provider {
@@ -68,12 +79,17 @@ func (b *Broker) provider(level string) Provider {
 	return nil
 }
 
+// Watch checks the session, and separately the refusal counts, every second.
 func (b *Broker) Watch(ctx context.Context) {
+	go everySecond(ctx, func() { b.repeats.flush(false) })
+	everySecond(ctx, b.look)
+}
+
+func everySecond(ctx context.Context, do func()) {
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
-		b.look()
-		_ = b.repeats.flush(false)
+		do()
 		select {
 		case <-ctx.Done():
 			return
@@ -113,10 +129,13 @@ func (b *Broker) End(cause string) {
 
 func (b *Broker) Stop() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.stopped = true
 	b.endLocked("service stopped")
-	_ = b.repeats.flush(true)
+	b.mu.Unlock()
+	b.repeats.flush(true)
+	ctx, cancel := context.WithTimeout(context.Background(), lastLines)
+	defer cancel()
+	b.journal.settle(ctx)
 }
 
 func (b *Broker) endLocked(cause string) {
@@ -130,7 +149,7 @@ func (b *Broker) endLocked(cause string) {
 	b.run, b.level, b.until = nil, "", time.Time{}
 	b.timer.Stop()
 	run.Stop()
-	_ = b.store.Record("ended", level, Row{"cause": cause})
+	b.journal.add("ended", level, Row{"cause": cause}, run.Logged())
 }
 
 func (b *Broker) Status() string {
@@ -253,6 +272,10 @@ func (b *Broker) Request(level, reason string, asked *int) error {
 }
 
 func (b *Broker) open(ctx context.Context, p Provider, level, reason string, minutes int, saved record) error {
+	b.journal.settle(ctx)
+	if ctx.Err() != nil {
+		return errors.New("the log cannot be written")
+	}
 	if err := b.store.Record("asked", level, Row{"minutes": minutes}); err != nil {
 		return errors.New("the log cannot be written")
 	}
@@ -266,6 +289,12 @@ func (b *Broker) open(ctx context.Context, p Provider, level, reason string, min
 		return errors.New("the provider refused the credential")
 	}
 	until := started.Add(min(time.Duration(minutes)*time.Minute, access.Life))
+	if err := b.store.Record("approved", level, Row{"minutes": minutes, "until": until.UTC().Format(time.RFC3339)}); err != nil {
+		return errors.New("the log cannot be written")
+	}
+	if ctx.Err() != nil {
+		return errors.New("cancelled")
+	}
 	run, err := access.Start(ctx, until, func(row Row) error {
 		write := b.store.Record
 		if row["decision"] == "deny" {
@@ -293,10 +322,6 @@ func (b *Broker) open(ctx context.Context, p Provider, level, reason string, min
 		<-run.Done()
 		b.endRun(run, "access stopped")
 	}()
-	if err := b.store.Record("approved", level, Row{"minutes": minutes, "until": until.UTC().Format(time.RFC3339)}); err != nil {
-		b.endLocked("log failure")
-		return errors.New("the log cannot be written")
-	}
 	return nil
 }
 
@@ -320,6 +345,10 @@ func (b *Broker) Revoke(level string) error {
 	saved, err := b.saved(level)
 	if err != nil {
 		return b.refuseUnasked("revoke", level, err)
+	}
+	b.journal.settle(ctx)
+	if ctx.Err() != nil {
+		return errors.New("the log cannot be written")
 	}
 	if err := b.store.Record("asked to revoke", level, nil); err != nil {
 		return errors.New("the log cannot be written")
@@ -356,14 +385,14 @@ func (b *Broker) Enroll(ctx context.Context, level string, secret []byte) error 
 	if err != nil {
 		return errors.New("the credential could not be sealed")
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.level == level {
-		b.endLocked("credential replaced")
-	}
 	if err := b.store.Write("sealed-"+level, sealed); err != nil {
 		return err
 	}
+	b.mu.Lock()
+	if b.level == level {
+		b.endLocked("credential replaced")
+	}
+	b.mu.Unlock()
 	return b.store.Record("enrolled", level, nil)
 }
 

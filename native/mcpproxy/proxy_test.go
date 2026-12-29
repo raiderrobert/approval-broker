@@ -118,6 +118,11 @@ func startWith(t *testing.T, life time.Duration, record func(core.Row) error) *r
 	return r
 }
 
+func (r *rig) stop() {
+	r.run.Stop()
+	<-r.run.Logged()
+}
+
 func body(method, tool, text string) string {
 	data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": map[string]any{"name": tool, "arguments": map[string]any{"q": text}}})
 	return string(data)
@@ -230,7 +235,7 @@ func TestRepliesNeverCarryTheToken(t *testing.T) {
 			}
 		})
 	}
-	r.run.Stop()
+	r.stop()
 	for n, c := range replies {
 		want := "allow"
 		if c.code != 200 || c.name == "reply-event" {
@@ -281,7 +286,7 @@ func TestTokenHandoffAndLog(t *testing.T) {
 	r.send("POST", "/gmail-read", body("tools/call", "tool-canary", "x"), nil)
 	r.send("POST", "/gmail-read?q=query-canary", body("tools/call", "get_message", "x"), nil)
 	r.send("POST", "/gmail-read", body("method-canary", "get_message", "x"), nil)
-	r.run.Stop()
+	r.stop()
 	text := fmt.Sprint(r.rows)
 	if strings.Contains(text, "canary") || strings.Contains(text, token) {
 		t.Fatal(text)
@@ -310,7 +315,7 @@ func TestOnlyKnownMethods(t *testing.T) {
 	if r.calls() != 5 {
 		t.Fatal(r.calls())
 	}
-	r.run.Stop()
+	r.stop()
 	for _, row := range r.rows[:len(refused)] {
 		if row["decision"] != "deny" || row["method"] != "other" {
 			t.Fatal(row)
@@ -375,7 +380,7 @@ func TestCallCutOffByEndIsStillLogged(t *testing.T) {
 	for r.calls() == 0 {
 		time.Sleep(5 * time.Millisecond)
 	}
-	r.run.Stop()
+	r.stop()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
@@ -383,6 +388,26 @@ func TestCallCutOffByEndIsStillLogged(t *testing.T) {
 	}
 	if len(r.rows) == 0 || r.rows[0]["step"] != "sent" || r.rows[0]["tool"] != "get_message" {
 		t.Fatal("call is missing from the log", r.rows)
+	}
+}
+
+func TestStopDoesNotWaitForAStuckLog(t *testing.T) {
+	hang, stuck := make(chan struct{}), make(chan struct{})
+	r := startWith(t, 10*time.Second, func(core.Row) error {
+		close(stuck)
+		<-hang
+		return errors.New("stuck")
+	})
+	defer close(hang)
+	go r.send("POST", "/gmail-read", body("tools/call", "not-listed", "x"), nil)
+	<-stuck
+	began := time.Now()
+	r.run.Stop()
+	if took := time.Since(began); took > 300*time.Millisecond {
+		t.Fatal("waited for the log", took)
+	}
+	if code := r.send("POST", "/gmail-read", body("tools/call", "get_message", "x"), nil); code != 0 {
+		t.Fatal("still answering", code)
 	}
 }
 

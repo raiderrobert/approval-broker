@@ -522,6 +522,24 @@ func TestRevokeRemovesEverythingOnlyWhenConfirmed(t *testing.T) {
 	}
 }
 
+func TestPromptTextStaysOnItsLine(t *testing.T) {
+	for given, want := range map[string]string{
+		"find the invoice from May":                                      "find the invoice from May",
+		"r\u00e9sum\u00e9 \u201cdraft\u201d":                             "r\u00e9sum\u00e9 \u201cdraft\u201d",
+		"\u8bf7\u6c42 \uc694\uccad \u0437\u0430\u043f\u0440\u043e\u0441": "\u8bf7\u6c42 \uc694\uccad \u0437\u0430\u043f\u0440\u043e\u0441",
+		"a" + strings.Repeat("\u0335\u0301\u20dd\u0489", 40) + "b":       "ab",
+		"a\ufe0f\U000e0100b":                                             "ab",
+		"a\u2028b\r\n\tc\u202ed":                                         "a b c d",
+		"a\u200bb\u3164c":                                                "a b?c",
+		"\ufdfd \u2e3b \U00012031 \U0001f468 \u0e01 \u1112\u1161":        "? ? ? ? ? ??",
+		"\xff": "?",
+	} {
+		if got := Clean(given); got != want {
+			t.Errorf("%+q became %+q, not %+q", given, got, want)
+		}
+	}
+}
+
 func TestRepeatedRefusalsShareOneLine(t *testing.T) {
 	r := newRig(t)
 	lines := func() int { return strings.Count(r.log(), "\n") }

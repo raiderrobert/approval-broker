@@ -1,3 +1,4 @@
+import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
@@ -55,6 +56,12 @@ func ask(_ data: Data, _ level: String, _ prompt: String) throws -> Data {
     return try unseal(data, level, context)
 }
 
+func browse(_ data: Data) throws {
+    guard let link = URL(string: String(decoding: data, as: UTF8.self)), link.scheme == "https", link.host != nil,
+        LSOpenCFURLRef(link as CFURL, nil) == noErr
+    else { throw Failure.invalid }
+}
+
 let args = CommandLine.arguments
 alarm(85)
 do {
@@ -64,6 +71,8 @@ do {
         FileHandle.standardOutput.write(try seal(input, args[2]))
     case "open" where args.count == 4:
         FileHandle.standardOutput.write(try ask(input, args[2], args[3]))
+    case "browse" where args.count == 2:
+        try browse(input)
     default: throw Failure.invalid
     }
 } catch Failure.opensWithoutPerson {

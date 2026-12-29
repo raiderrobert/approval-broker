@@ -159,6 +159,11 @@ func client(store *core.Store, change bool) (google.Client, error) {
 	return c, store.Write("google-client.json", data)
 }
 
+func openLink(browser *exec.Cmd, link string) error {
+	browser.Stdin = strings.NewReader(link)
+	return browser.Run()
+}
+
 func signin(level string, change bool) error {
 	store, err := core.OpenStore(stateDir, 0)
 	if err != nil {
@@ -181,11 +186,11 @@ func signin(level string, change bool) error {
 	ctx, done := context.WithTimeout(stop, 5*time.Minute)
 	defer done()
 	secret, err := google.New(mcpproxy.Launcher{}).SignIn(ctx, level, c, func(link string) error {
-		cmd, err := core.InSession(ctx, settings.UID, "/usr/bin/open", link)
+		cmd, err := core.InSession(ctx, settings.UID, programs+"presence", "browse")
 		if err != nil {
 			return err
 		}
-		return cmd.Run()
+		return openLink(cmd, link)
 	})
 	if err != nil {
 		return err

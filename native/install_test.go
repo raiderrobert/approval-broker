@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,6 +38,16 @@ case "$tool $*" in
 esac
 `
 
+const unpacked = "private/var/root/approval-get/source"
+
+const fakeCompile = `#!/bin/sh
+set -eu
+echo "compile $*" >> "$FAKE/calls"
+test ! -e "$FAKE/broken-compile"
+mkdir -p "$2" "$3"
+cp "$FAKE"/dist/* "$3"
+`
+
 type sandbox struct {
 	t    *testing.T
 	root string
@@ -48,7 +56,7 @@ type sandbox struct {
 func newSandbox(t *testing.T, service string) *sandbox {
 	t.Helper()
 	s := &sandbox{t, t.TempDir()}
-	for _, dir := range []string{"Library/LaunchDaemons", "private/var/db", "private/var/run", "private/var/root", "dist", "bin", "broken-list", "broken-empty"} {
+	for _, dir := range []string{"Library/LaunchDaemons", "private/var/db", "private/var/run", unpacked, "dist", "bin", "broken-list", "broken-empty"} {
 		if err := os.MkdirAll(s.path(dir), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -56,13 +64,12 @@ func newSandbox(t *testing.T, service string) *sandbox {
 	for _, name := range []string{"id", "stat", "dscl", "launchctl", "chown"} {
 		s.write("bin/"+name, fakeTools)
 	}
-	hashes := ""
-	files := map[string]string{"approval": service, "approval-proxy": "proxy", "presence": "presence", "uninstall": s.adapt("../uninstall")}
-	for name, text := range files {
+	for name, text := range map[string]string{"approval": service, "approval-proxy": "proxy", "presence": "presence"} {
 		s.write("dist/"+name, text)
-		hashes += fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(text)), name)
 	}
-	s.write("install", strings.Replace(s.adapt("../install.in"), "@HASHES@\n", hashes, 1))
+	s.write(unpacked+"/uninstall", s.adapt("../uninstall"))
+	s.write(unpacked+"/install", s.adapt("../install"))
+	s.write(unpacked+"/compile", fakeCompile)
 	return s
 }
 
@@ -84,7 +91,6 @@ func (s *sandbox) adapt(name string) string {
 	return strings.NewReplacer(
 		"=/Library/", "="+s.root+"/Library/",
 		"=/private/", "="+s.root+"/private/",
-		"=@SOURCE@", "="+s.root+"/dist",
 		"PATH=/usr/bin", "PATH="+s.root+"/bin:/usr/bin",
 	).Replace(string(data))
 }
@@ -99,7 +105,7 @@ func (s *sandbox) run(input string, args ...string) (string, error) {
 
 func (s *sandbox) clean() {
 	s.t.Helper()
-	for _, pattern := range []string{"Library/ApprovalService", "Library/LaunchDaemons/*", "private/var/db/*", "private/var/run/*", "private/var/root/*", "records/*/*", "running"} {
+	for _, pattern := range []string{"Library/ApprovalService", "Library/LaunchDaemons/*", "private/var/db/*", "private/var/run/*", "private/var/root/approval-install*", "records/*/*", "running"} {
 		if found, _ := filepath.Glob(s.path(pattern)); len(found) != 0 {
 			s.t.Fatal("left behind", found)
 		}
@@ -108,7 +114,7 @@ func (s *sandbox) clean() {
 
 func TestInstallThenUninstall(t *testing.T) {
 	s := newSandbox(t, "#!/bin/sh\nexit 0\n")
-	if out, err := s.run("", s.path("install")); err != nil {
+	if out, err := s.run("", s.path(unpacked+"/install")); err != nil {
 		t.Fatal(out)
 	}
 	modes := map[string]os.FileMode{"Library/ApprovalService": 0o755, "Library/ApprovalService/presence": 0o755, "Library/LaunchDaemons/local.approval-service.plist": 0o644, "private/var/db/approval-service": 0o700, "private/var/db/approval-service/settings.json": 0o600}
@@ -128,7 +134,7 @@ func TestInstallThenUninstall(t *testing.T) {
 	if id, _ := os.ReadFile(s.path("records/Users/_approvalproxy/UniqueID")); string(id) != "497\n" {
 		t.Fatal("wrong account number", string(id))
 	}
-	if out, err := s.run("", s.path("install")); err == nil || !strings.Contains(out, "already exists") {
+	if out, err := s.run("", s.path(unpacked+"/install")); err == nil || !strings.Contains(out, "already exists") {
 		t.Fatal(out)
 	}
 	s.write("private/var/db/approval-service/sealed-trial", "sealed")
@@ -159,21 +165,62 @@ func (s *sandbox) called(text string) bool {
 
 func (s *sandbox) install() {
 	s.t.Helper()
-	if out, err := s.run("", s.path("install")); err != nil {
+	if out, err := s.run("", s.path(unpacked+"/install")); err != nil {
 		s.t.Fatal(out)
 	}
 }
 
 const working = "#!/bin/sh\nexit 0\n"
 
-func TestInstallerRefusesChangedFiles(t *testing.T) {
-	for _, name := range []string{"approval", "approval-proxy", "presence", "uninstall"} {
-		s := newSandbox(t, working)
-		s.write("dist/"+name, "changed")
-		if out, err := s.run("", s.path("install")); err == nil || !strings.Contains(out, "Nothing was installed") {
-			t.Fatal(out)
+func TestInstallerBuildsInsideTheRootFolder(t *testing.T) {
+	s := newSandbox(t, working)
+	s.install()
+	calls, _ := os.ReadFile(s.path("calls"))
+	for _, line := range strings.Split(string(calls), "\n") {
+		args := strings.Fields(line)
+		if len(args) == 0 || args[0] != "compile" {
+			continue
 		}
-		s.clean()
+		if len(args) != 4 || args[1] != s.path(unpacked) || !strings.HasPrefix(args[2], s.path("private/var/root/approval-install.")) || !strings.HasPrefix(args[3], s.path("private/var/root/approval-install.")) {
+			t.Fatal(line)
+		}
+		return
+	}
+	t.Fatal("nothing was built")
+}
+
+func TestInstallerRefusesAFolderOthersCanChange(t *testing.T) {
+	s := newSandbox(t, working)
+	for _, name := range []string{"install", "compile", "uninstall"} {
+		data, err := os.ReadFile(s.path(unpacked + "/" + name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.write("dist/"+name, string(data))
+	}
+	if out, err := s.run("", s.path("dist/install")); err == nil || !strings.Contains(out, "nothing was installed") {
+		t.Fatal(out)
+	}
+	s.clean()
+	if s.called("compile") {
+		t.Fatal("built from a folder that others can change")
+	}
+}
+
+func TestInstallerStopsWhenTheBuildFails(t *testing.T) {
+	s := newSandbox(t, working)
+	s.write("broken-compile", "")
+	if out, err := s.run("", s.path(unpacked+"/install")); err == nil || !strings.Contains(out, "Nothing was installed.") {
+		t.Fatal(out)
+	}
+	s.clean()
+	s = newSandbox(t, working)
+	s.write(unpacked+"/compile", fakeCompile+"touch \"$FAKE/running\"\n")
+	if out, err := s.run("", s.path(unpacked+"/install")); err == nil || !strings.Contains(out, "already exists. Nothing was installed.") {
+		t.Fatal("missed a service that appeared during the build", out)
+	}
+	if s.has("Library/ApprovalService") || s.called("dscl . -create") {
+		t.Fatal("changed something")
 	}
 }
 
@@ -184,7 +231,7 @@ func TestFailedInstallCleansUp(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newSandbox(t, service)
-			if out, err := s.run("", s.path("install")); err == nil || !strings.Contains(out, "Removing only what it added") {
+			if out, err := s.run("", s.path(unpacked+"/install")); err == nil || !strings.Contains(out, "Removing only what it added") {
 				t.Fatal(out)
 			}
 			s.clean()
@@ -194,7 +241,7 @@ func TestFailedInstallCleansUp(t *testing.T) {
 
 func TestRollbackKeepsWhatItDidNotCreate(t *testing.T) {
 	s := newSandbox(t, "#!/bin/sh\nmkdir \"$FAKE/private/var/run/approval-service\"\ntouch \"$FAKE/private/var/run/approval-service/other\" \"$FAKE/running\"\nexit 1\n")
-	if out, err := s.run("", s.path("install")); err == nil || !strings.Contains(out, "Removing only what it added") {
+	if out, err := s.run("", s.path(unpacked+"/install")); err == nil || !strings.Contains(out, "Removing only what it added") {
 		t.Fatal(out)
 	}
 	if !s.has("private/var/run/approval-service/other") || !s.has("running") || s.called("launchctl bootout") {
@@ -218,7 +265,7 @@ func TestInstallerRefusesExistingPieces(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := newSandbox(t, working)
 			make(s)
-			out, err := s.run("", s.path("install"))
+			out, err := s.run("", s.path(unpacked+"/install"))
 			if err == nil || !strings.Contains(out, "already exists. Nothing was installed.") {
 				t.Fatal(out)
 			}
@@ -237,7 +284,7 @@ func TestInstallerStopsWhenLookupsFail(t *testing.T) {
 		t.Run(broken, func(t *testing.T) {
 			s := newSandbox(t, working)
 			s.write(broken, "")
-			if out, err := s.run("", s.path("install")); err == nil || !strings.Contains(out, "Nothing was installed.") {
+			if out, err := s.run("", s.path(unpacked+"/install")); err == nil || !strings.Contains(out, "Nothing was installed.") {
 				t.Fatal(out)
 			}
 			s.clean()
@@ -248,7 +295,7 @@ func TestInstallerStopsWhenLookupsFail(t *testing.T) {
 	}
 	s := newSandbox(t, working)
 	s.write("broken-create", "")
-	if out, err := s.run("", s.path("install")); err == nil {
+	if out, err := s.run("", s.path(unpacked+"/install")); err == nil {
 		t.Fatal(out)
 	}
 	s.clean()
